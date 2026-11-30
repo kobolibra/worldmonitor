@@ -86,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	private var lastProgressAt = 0.0
 	private var lastStatsAt = 0.0
 	private var stallObserver: NSObjectProtocol?
+	private var displayObserver: NSKeyValueObservation?
 	private var stalled = false
 	private var settlingSince: Double?
 	private var bufferingShown = false
@@ -114,51 +115,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	/// Which rung's own playlist is currently open, or 0 for the master.
 	private var pinnedHeight = 0
 
-	// MARK: Buffering
-	//
-	// Mostly left to AVFoundation, and this is the second time that has had to
-	// be learned.
-	//
-	// This app was measured smooth on exactly one configuration - several Mbps,
-	// a few seconds buffered, under ten seconds behind live - and that
-	// configuration set nothing here beyond the live offset below. Two later
-	// attempts to improve on it both made it materially worse:
-	//
-	//   build 11  switched off automaticallyPreservesTimeOffsetFromLive, so the
-	//             player rode the live edge. There is nothing past the edge to
-	//             prefetch, so the throughput estimate collapsed and the ladder
-	//             went with it: 400 kbps at 2.1s behind live.
-	//
-	//   build 12  restored the offset but also set
-	//             preferredForwardBufferDuration to 24s. That reads like "be
-	//             more resilient" and behaves like "prefer whichever rung fills
-	//             fastest", because a standing forward-buffer requirement is a
-	//             promise the adaptive logic has to keep and the bottom rung
-	//             keeps it most cheaply: 24.3s buffered, still 400 kbps.
-	//
-	// The pattern in both is the same. Each knob was read as a statement about
-	// safety and is really a statement about which rung to prefer. The framework
-	// balances these against each other with far more information than this
-	// process has - it can see segment timings, it cannot be told about them.
-	//
-	// So the only thing set is where to stand relative to the live edge, which
-	// is a genuine editorial choice and not a performance hint.
-	//
-	// What the framework does not offer at all is the pair of things the Android
-	// build has always had: a cushion that applies only after a starve, and a
-	// ceiling on the rate used to recover the offset. Neither is a hint about
-	// which rung to prefer, which is exactly why neither could be expressed as
-	// one of the knobs above. They live in Playback.swift and are applied on the
-	// same one second tick the rail already runs on.
-
-	/// Decides, per tick, whether to hold through a starve, whether to run
-	/// slightly fast to recover the live offset, and whether a pinned rung has
-	/// stopped being worth its pin.
+	// AVPlayer refills its own media buffer. The governor only controls
+	// catch-up rate and recovery when the previous playback position expires.
 	private let governor = PlaybackGovernor()
-
-	/// Paused by the viewer, as opposed to paused by the governor while the
-	/// buffer refills. The two must not be confused: a held pause resumes
-	/// itself, a viewer's pause does not, and rate == 0 cannot tell them apart.
 	private var userPaused = false
 
 	private var targetOffset: Double { governor.tuning.targetOffset }
@@ -408,7 +367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		// Play immediately. The offset was declared above before the first frame
 		// exists, so the framework positions the playhead correctly from the
 		// start - no deferred play(), no reposition after the fact, no hitch.
-		startStats(for: playerItem)
+		startStats(for: playerItem, layer: layer)
 		if !userPaused { p.play() }
 	}
 
@@ -437,7 +396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		userPaused.toggle()
 		if userPaused {
 			p.pause()
-		} else if NativeLivePlayback.Timeline(item: it).expired {
+		} else if !seekingToLive && NativeLivePlayback.Timeline(item: it).expired {
 			seekToLive(p, item: it)
 		} else {
 			p.play()
@@ -692,8 +651,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
 	// MARK: - Playback sampling and telemetry
 
-	private func startStats(for item: AVPlayerItem) {
+	private func startStats(for item: AVPlayerItem, layer: AVPlayerLayer) {
 		stopStats()
+		displayObserver = layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self, weak layer] _, change in
+			guard change.newValue == true else { return }
+			DispatchQueue.main.async {
+				guard let self = self, self.playerLayer === layer else { return }
+				self.tick()
+			}
+		}
 		stallObserver = NotificationCenter.default.addObserver(
 			forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main
 		) { [weak self, weak item] _ in
@@ -712,6 +678,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		statsTimer = nil
 		if let observer = stallObserver { NotificationCenter.default.removeObserver(observer) }
 		stallObserver = nil
+		displayObserver?.invalidate()
+		displayObserver = nil
 	}
 
 	/// How far behind the actual broadcast the frame on screen is.
@@ -772,22 +740,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	/// for the pinned rung when it does not, and nothing at all rather than a
 	/// throughput wearing a bitrate's label. Throughput still travels to the
 	/// page, under its own name, where it can be labelled for what it is.
-	private func videoBitrate(_ it: AVPlayerItem) -> Int? {
-		if let event = it.accessLog()?.events.last, event.indicatedBitrate > 0 {
+	private func videoBitrate(_ event: AVPlayerItemAccessLogEvent?) -> Int? {
+		if let event = event, event.indicatedBitrate > 0 {
 			return Int(event.indicatedBitrate)
 		}
 		if pinnedHeight != 0, let declared = variantBitrates[pinnedHeight], declared > 0 {
 			return declared
 		}
 		return nil
-	}
-
-	/// How fast the segments are arriving. A diagnostic, never the bitrate.
-	private func throughput(_ it: AVPlayerItem) -> Int? {
-		guard let event = it.accessLog()?.events.last, event.observedBitrate > 0 else {
-			return nil
-		}
-		return Int(event.observedBitrate)
 	}
 
 	private func tick() {
@@ -895,8 +855,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		// A bitrate, or nothing at all. Never a throughput in its place - see
 		// videoBitrate. The throughput travels under its own key so that the two
 		// can never again be read as the same measurement.
-		if let bps = videoBitrate(it) { payload["bps"] = bps }
-		if let net = throughput(it) { payload["net"] = net }
+		let access = it.accessLog()?.events.last
+		if let bps = videoBitrate(access) { payload["bps"] = bps }
+		if let throughput = access?.observedBitrate, throughput > 0 { payload["net"] = Int(throughput) }
 		if size.width > 0 {
 			payload["w"] = Int(size.width)
 			payload["h"] = Int(size.height)
@@ -904,9 +865,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		payload["muted"] = p.isMuted
 		payload["volume"] = Double(p.volume)
 		payload["pip"] = pipWindow != nil
-		// The viewer's intent, not the rate. A hold is not a pause: the rail
-		// would otherwise offer a play button for something that is about to
-		// resume on its own.
+		// AVPlayer's automatic wait keeps the pause control available.
 		payload["paused"] = userPaused
 		send(payload)
 	}

@@ -63,7 +63,9 @@ jobs:
         timeout-minutes: 7
         run: |
           set -o pipefail
-          bash macos/tests/native-hls/run.sh 2>&1 | tee "$RUNNER_TEMP/native-hls.log"
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then args=(--public); fi
+          bash macos/tests/native-hls/run.sh "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/native-hls.log"
 
       - name: Zip it
         if: github.event_name != 'pull_request'

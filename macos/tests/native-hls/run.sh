@@ -42,3 +42,11 @@ for profile in long short; do
   wait "$server_pid" 2>/dev/null || true
   server_pid=
 done
+
+if [[ "${1:-}" == "--public" ]]; then
+  for feed in asia phoenix-us; do
+    if ! "$work/probe" "https://www.bloomberg.com/media-manifest/streams/$feed.m3u8" "public-$feed"; then
+      printf 'PUBLIC %s unavailable from this runner\n' "$feed"
+    fi
+  done
+fi

@@ -12,7 +12,7 @@ root = pathlib.Path(sys.argv[1])
 port_file = pathlib.Path(sys.argv[2])
 segment_seconds = int(sys.argv[3])
 segment_count = len(list(root.glob("video-*.ts")))
-window = 6
+window = 5
 started = time.monotonic()
 program_start = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
     seconds=window * segment_seconds + 2
@@ -48,7 +48,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             lines = [
                 "#EXTM3U",
                 "#EXT-X-VERSION:3",
-                f"#EXT-X-TARGETDURATION:{segment_seconds}",
+                f"#EXT-X-TARGETDURATION:{3 if segment_seconds == 2 else 15}",
                 f"#EXT-X-MEDIA-SEQUENCE:{first}",
                 f"#EXT-X-PROGRAM-DATE-TIME:{program.isoformat(timespec='milliseconds')}",
             ]
