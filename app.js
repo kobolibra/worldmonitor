@@ -653,17 +653,17 @@
   function applyPreferredLevel(){
     clearRelock();
     if(prefQuality === "auto"){
-      lockedHeight = null; applyLevel(-1); setActiveQuality("auto"); return;
+      lockedHeight = null; setActiveQuality("auto"); return;
     }
     var want = parseInt(prefQuality, 10);
     var heights = Object.keys(heightIndex).map(Number).sort(function(a, b){ return b - a; });
     if(!heights.length || !isFinite(want)){
-      lockedHeight = null; applyLevel(-1); setActiveQuality("auto"); return;
+      lockedHeight = null; setActiveQuality("auto"); return;
     }
     var pick = -1, i;
     for(i = 0; i < heights.length; i++){ if(heights[i] === want){ pick = heights[i]; break; } }
     if(pick < 0){ for(i = 0; i < heights.length; i++){ if(heights[i] <= want){ pick = heights[i]; break; } } }
-    if(pick < 0){ lockedHeight = null; applyLevel(-1); setActiveQuality("auto"); return; }
+    if(pick < 0){ lockedHeight = null; setActiveQuality("auto"); return; }
     lockedHeight = pick;
     applyLevel(heightIndex[pick]);
     measuredBps = 0;
@@ -855,6 +855,11 @@
     if(!systemFallback && Hls && Hls.isSupported()){
       var engine = new Hls({
         enableWorker: true,
+        autoStartLoad: false,
+        // Decode the first auto rendition immediately instead of spending a
+        // complete segment on an ABR probe that never reaches the screen.
+        startLevel: 0,
+        testBandwidth: false,
         lowLatencyMode: false,
         liveSyncDuration: 18,
         liveMaxLatencyDuration: 36,
@@ -885,6 +890,7 @@
       });
       listen(Hls.Events.MANIFEST_PARSED, function(){
         buildQualityMenu();
+        engine.startLoad();
         attemptPlay(token);
       });
       listen(Hls.Events.LEVEL_SWITCHED, function(){
