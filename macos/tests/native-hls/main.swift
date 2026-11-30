@@ -46,7 +46,7 @@ func pump() {
 		frames += 1
 		if !started {
 			started = true
-			NativeLivePlayback.firstFrame(player: player, item: item)
+			NativeLivePlayback.firstFrame(player: player, item: item, wantsPlayback: true)
 		}
 	}
 	let sampleTime = monotonicSeconds()
@@ -105,7 +105,7 @@ waitUntil("decoded first HLS frame", timeout: 18) { started }
 let firstFrame = monotonicSeconds() - startAt
 let firstTimeline = NativeLivePlayback.Timeline(item: item)
 let programDelay = item.currentDate().map { Date().timeIntervalSince($0) }
-print(String(format: "NATIVE %@ first-frame=%.2fs initial-edge=%.2fs window=%.2fs program-delay=%.2fs",
+print(String(format: "NATIVE %@ first-frame=%.2fs seekable-offset=%.2fs seekable-window=%.2fs program-delay=%.2fs",
 			 profile, firstFrame, firstTimeline.edge ?? -1, firstTimeline.window ?? -1, programDelay ?? -1))
 guard firstTimeline.window != nil else { fail("fixture did not open as live HLS") }
 waitUntil("continuous startup playback", timeout: 8) {

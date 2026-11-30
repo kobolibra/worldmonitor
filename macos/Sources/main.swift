@@ -787,10 +787,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		if !everPlayed, readyForDisplay {
 			everPlayed = true
 			lastProgressAt = clock
-			NativeLivePlayback.firstFrame(player: p, item: it)
-			// Earlier AVPlayer startup modes can lose the initial rate request
-			// before the first frame. A deliberate pause always takes precedence.
-			if !userPaused && control == .paused { p.play() }
+			let wantsPlayback = !userPaused && (pipView == nil || control != .paused)
+			NativeLivePlayback.firstFrame(player: p, item: it, wantsPlayback: wantsPlayback)
 			send(["t": "playing"])
 		}
 
@@ -849,7 +847,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			payload["lat"] = behind
 			payload["true"] = false
 		}
-		if let behind = behind { payload["edge"] = behind }
+		if let behind = behind {
+			payload["edge"] = behind
+			payload["edgeKind"] = "seekable"
+		}
 		payload["target"] = governor.effectiveTarget(window: window)
 		payload["rate"] = Double(p.rate)
 		// A bitrate, or nothing at all. Never a throughput in its place - see

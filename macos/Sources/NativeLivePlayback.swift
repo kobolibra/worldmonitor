@@ -17,10 +17,12 @@ enum NativeLivePlayback {
 
 	/// Keep the established fast first frame. After it renders, AVPlayer owns
 	/// buffering and can wait for enough media without a manual pause/play loop.
-	static func firstFrame(player: AVPlayer, item: AVPlayerItem) {
+	static func firstFrame(player: AVPlayer, item: AVPlayerItem, wantsPlayback: Bool) {
 		player.automaticallyWaitsToMinimizeStalling = true
 		// Keep the recovered buffer. Catch-up is limited by the governor.
 		item.automaticallyPreservesTimeOffsetFromLive = false
+		// AVPlayer can clear the requested rate when live buffering policy changes.
+		if wantsPlayback { player.play() }
 	}
 
 	static func viewerPaused(previous: Bool, started: Bool, seeking: Bool,
@@ -35,6 +37,8 @@ enum NativeLivePlayback {
 	struct Timeline {
 		let position: Double
 		let buffer: Double?
+		/// Distance to the end of AVPlayer's seekable range. The published
+		/// playlist and already downloaded media may extend further.
 		let edge: Double?
 		let window: Double?
 		let expired: Bool
