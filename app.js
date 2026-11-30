@@ -115,6 +115,10 @@
   var hls = null;
   var retryTimer = null, countdownTimer = null;
   var retryCount = 0, netRecovery = 0, mediaRecovery = 0;
+  var session = 0, videoEvents = null;
+  var lastProgress = 0, lastPosition = NaN, healthySince = 0;
+  var played = false, waiting = false, autoplayBlocked = false, systemFallback = false;
+  var timing = null, baseTarget = null, programFragment = null;
   var measuredBps = 0;
   var fragSecs = 0;
   var heightIndex = {};
@@ -147,7 +151,16 @@
     stateTxt.textContent = ""; stateSub.textContent = ""; setTitle("");
   }
   function showHint(){ hintEl.classList.remove("show"); void hintEl.offsetWidth; hintEl.classList.add("show"); }
-  function destroyHls(){ if(hls){ try{ hls.destroy(); }catch(e){} hls = null; } }
+  function stopWebPlayback(){
+    if(videoEvents){ videoEvents(); videoEvents = null; }
+    if(hls){
+      var previous = hls;
+      hls = null;
+      previous.destroy();
+    }
+    video.pause();
+    if(video.hasAttribute("src")){ video.removeAttribute("src"); video.load(); }
+  }
 
   function backoffMs(n){
     var steps = [3000, 5000, 8000, 13000, 21000, 30000];
@@ -495,10 +508,8 @@
     sName.textContent = s.name;
     /* A deliberate restart, not a failure: clear the backoff ladder, and drop
        the native src too or Safari keeps decoding the old feed underneath. */
-    retryCount = 0; netRecovery = 0; mediaRecovery = 0;
-    clearTimeout(retryTimer); clearInterval(countdownTimer);
-    destroyHls();
-    try{ video.pause(); video.removeAttribute("src"); video.load(); }catch(e){}
+    retryCount = 0;
+    systemFallback = false;
     playHls();
   }
   buildSourceMenu();
@@ -562,12 +573,12 @@
         clearRelock();
         if(v === "auto"){
           lockedHeight = null;
-          applyLevel(-1);
+          applyLevel(-1, true);
           savePref("auto");
         } else {
           var idx = parseInt(v, 10), lv = hls.levels[idx];
           lockedHeight = (lv && lv.height) || null;
-          applyLevel(idx);
+          applyLevel(idx, true);
           savePref(lv && lv.height ? String(lv.height) : "auto");
         }
         measuredBps = 0;
@@ -590,17 +601,14 @@
   function applyLevel(idx, soft){
     if(!hls) return;
     try{
-      if(soft && idx >= 0) hls.nextLevel = idx;
+      if(soft) hls.nextLevel = idx;
       else hls.currentLevel = idx;
       if(idx >= 0) hls.startLevel = idx;
     }catch(e){}
   }
   function indexForHeight(h){
     if(!hls || !hls.levels) return -1;
-    for(var i = 0; i < hls.levels.length; i++){
-      if((hls.levels[i].height || 0) === h) return i;
-    }
-    return -1;
+    return heightIndex[h] == null ? -1 : heightIndex[h];
   }
   function activeHeight(){
     var l = (hls && hls.levels && hls.currentLevel >= 0) ? hls.levels[hls.currentLevel] : null;
@@ -631,7 +639,7 @@
       return;
     }
     qFoot.textContent = LOCK_RETRY;
-    clearTimeout(relockTimer);
+    if(relockTimer !== null) return;
     relockTimer = setTimeout(function(){
       relockTimer = null;
       if(lockedHeight == null || !hls) return;
@@ -689,38 +697,36 @@
     if(cell) cell.textContent = lv ? ("\u5f53\u524d " + levelLabel(lv)) : "";
   }
 
-  /* ---------- Live edge ----------
-     hls.latency is the real distance from the live edge; liveSyncPosition is
-     only our own target, so measuring against it reports drift, not latency. */
+  /* ---------- Live edge ---------- */
   function targetLatency(){
-    var t = hls && hls.targetLatency;
-    return (typeof t === "number" && t > 0) ? t : 20;
+    var target = hls ? hls.targetLatency : Math.min(12, edgeWindow() || 12);
+    return timing ? Math.min(target || timing.target, timing.window) : (target || 18);
+  }
+  function edgeWindow(){
+    var seekable = video.seekable, i = seekable.length - 1;
+    return i >= 0 ? seekable.end(i) - seekable.start(i) : 0;
   }
   function latency(){
-    if(hls && typeof hls.latency === "number" && hls.latency > 0) return hls.latency;
-    var b = video.buffered;
-    if(b && b.length) return Math.max(0, b.end(b.length - 1) - video.currentTime);
-    return NaN;
+    if(hls) return hls.latency > 0 ? hls.latency : NaN;
+    var seekable = video.seekable;
+    return seekable.length ? Math.max(0, seekable.end(seekable.length - 1) - video.currentTime) : NaN;
   }
-  /* Seconds of playable video ahead of the playhead. This is what predicts a
-     stall; latency does not. */
   function bufferAhead(){
     var b = video.buffered, t = video.currentTime;
-    if(!b) return NaN;
     for(var i = 0; i < b.length; i++){
-      if(t >= b.start(i) - 0.2 && t <= b.end(i)) return Math.max(0, b.end(i) - t);
+      if(t >= b.start(i) - 0.05 && t <= b.end(i)) return Math.max(0, b.end(i) - t);
     }
     return 0;
   }
   function liveEdge(){
-    if(hls && isFinite(hls.liveSyncPosition)) return hls.liveSyncPosition;
-    var b = video.buffered;
-    return (b && b.length) ? b.end(b.length - 1) : NaN;
+    if(hls) return hls.liveSyncPosition;
+    var seekable = video.seekable, i = seekable.length - 1;
+    return i >= 0 ? Math.max(seekable.start(i), seekable.end(i) - targetLatency()) : NaN;
   }
   function jumpToLive(){
     if(NAT && NAT.live()) return;
     var e = liveEdge();
-    if(!isFinite(e)) return;
+    if(!Number.isFinite(e)) return;
     try{ video.currentTime = e; }catch(err){}
     video.play().catch(noop);
   }
@@ -732,24 +738,21 @@
      A blocked autoplay is reported by rejecting the promise play() returns; it
      is never thrown, so a try block around it sees nothing. Only in that
      rejection do we mute, and only then is the tap-to-unmute hint shown. */
-  function attemptPlay(){
+  function attemptPlay(token){
     video.muted = !wantSound;
     screenEl.classList.toggle("mutedState", video.muted);
-    var p;
-    try{ p = video.play(); }catch(e){ p = null; }
-    if(!p || typeof p["catch"] !== "function") return;
-    p["catch"](function(){
-      if(!wantSound){
-        /* Muted and still refused: nothing left to concede. */
-        var m = video.play();
-        if(m && typeof m["catch"] === "function") m["catch"](noop);
-        return;
-      }
+    var request = video.play();
+    if(!request) return;
+    request.catch(function(error){
+      if(token !== session || !error || error.name !== "NotAllowedError") return;
+      if(!wantSound){ autoplayBlocked = true; return; }
       forcedMute = true;
       video.muted = true;
       screenEl.classList.add("mutedState");
-      var q = video.play();
-      if(q && typeof q["catch"] === "function") q["catch"](noop);
+      var mutedRequest = video.play();
+      if(mutedRequest) mutedRequest.catch(function(error){
+        if(token === session && error.name === "NotAllowedError") autoplayBlocked = true;
+      });
       showHint();
     });
   }
@@ -764,7 +767,11 @@
     statRate: statRate, statBuf: statBuf, statLat: statLat,
     liveBtn: liveBtn, liveTxt: liveTxt,
     itemHtml: itemHtml, closeQMenu: closeQMenu,
-    showLoading: showLoading, showError: showError, clearState: clearState,
+    showLoading: showLoading, showError: showError,
+    clearState: function(){
+      clearTimeout(retryTimer); clearInterval(countdownTimer);
+      retryCount = 0; clearState();
+    },
     scheduleRetry: scheduleRetry,
     savePref: savePref,
     pref: function(){ return prefQuality; },
@@ -777,177 +784,180 @@
   /* ---------- Playback ---------- */
   function playHls(){
     clearTimeout(retryTimer); clearInterval(countdownTimer);
-    /* A native player needs no hls.js at all, so do not wait for it. */
-    if(window.Hls || (NAT && !NAT.dead)) return startPlayback();
-    showLoading(retryCount === 0 ? "\u6b63\u5728\u52a0\u8f7d\u64ad\u653e\u7ec4\u4ef6\u2026" : "\u6b63\u5728\u91cd\u65b0\u52a0\u8f7d\u64ad\u653e\u7ec4\u4ef6\u2026");
-    var wait = window.__hlsReady || function(cb){ cb(false); };
-    wait(function(ok){
-      if(!ok && !window.Hls && !nativeOk()){
-        scheduleRetry("\u64ad\u653e\u7ec4\u4ef6\u52a0\u8f7d\u5931\u8d25", "\u4e09\u4e2a\u955c\u50cf\u6e90\u90fd\u6ca1\u80fd\u52a0\u8f7d hls.js\u3002\u901a\u5e38\u662f\u7f51\u7edc\u53d7\u9650\u6216\u88ab\u5e7f\u544a\u62e6\u622a\u63d2\u4ef6\u963b\u65ad\u3002");
+    var token = ++session;
+    stopWebPlayback();
+    if(window.Hls || systemFallback || (NAT && NAT.canStart(streamUrl()))) return startPlayback(token);
+    showLoading("\u6b63\u5728\u52a0\u8f7d\u64ad\u653e\u7ec4\u4ef6\u2026");
+    window.__hlsReady(function(ok){
+      if(token !== session) return;
+      if(!ok && !nativeOk()){
+        scheduleRetry("\u64ad\u653e\u7ec4\u4ef6\u52a0\u8f7d\u5931\u8d25");
         return;
       }
-      startPlayback();
+      startPlayback(token);
     });
   }
 
-  function startPlayback(){
+  function failWebPlayback(token, trySystem){
+    if(token !== session) return;
+    ++session;
+    stopWebPlayback();
+    if(trySystem && !systemFallback && nativeOk()){
+      systemFallback = true;
+      playHls();
+    } else {
+      scheduleRetry("\u76f4\u64ad\u8fde\u63a5\u4e2d\u65ad");
+    }
+  }
+
+  function startPlayback(token){
     video.style.display = "block";
     showLoading(retryCount === 0 ? "\u6b63\u5728\u8fde\u63a5 Bloomberg \u5b98\u65b9\u76f4\u64ad\u2026" : "\u6b63\u5728\u91cd\u65b0\u8fde\u63a5\u2026");
-    destroyHls();
     resetQuality();
-    measuredBps = 0;
-    fragSecs = 0;
-    /* Every restart is a fresh chance at sound: a refusal earlier in the
-       session does not mean the page is still ungestured now. */
+    measuredBps = 0; fragSecs = 0; timing = null; programFragment = null; baseTarget = null;
+    lastProgress = performance.now(); healthySince = 0; lastPosition = NaN;
+    played = false; waiting = false; autoplayBlocked = false;
+    netRecovery = 0; mediaRecovery = 0;
     forcedMute = false;
     video.muted = !wantSound;
-    try{ video.playbackRate = 1; }catch(e){}
+    video.playbackRate = 1;
     screenEl.classList.toggle("mutedState", video.muted);
 
-    /* Inside our own shells the picture belongs to a hardware decoder: no
-       remux in JavaScript, no MSE codec restrictions, no CORS check. Returning
-       true means the shell has taken it and everything below is skipped. */
     if(NAT && NAT.start(streamUrl(), NATIVE_API)) return;
 
-    if(window.Hls && window.Hls.isSupported()){
-      hls = new window.Hls({
+    function onPlaying(){
+      if(token !== session) return;
+      autoplayBlocked = false;
+      waiting = false;
+      played = true;
+      lastProgress = performance.now();
+      clearState();
+    }
+    function onWaiting(){
+      if(token !== session) return;
+      waiting = true;
+      healthySince = 0;
+      if(video.playbackRate > 1) video.playbackRate = 1;
+    }
+    function onVideoError(){
+      if(!hls) failWebPlayback(token, false);
+    }
+    video.addEventListener("playing", onPlaying);
+    video.addEventListener("waiting", onWaiting);
+    video.addEventListener("error", onVideoError);
+    videoEvents = function(){
+      video.removeEventListener("playing", onPlaying);
+      video.removeEventListener("waiting", onWaiting);
+      video.removeEventListener("error", onVideoError);
+    };
+
+    var Hls = window.Hls;
+    if(!systemFallback && Hls && Hls.isSupported()){
+      var engine = new Hls({
         enableWorker: true,
-
-        /* Media behind the playhead shares the SourceBuffer quota with media
-           ahead of it, and that quota is much smaller inside a WebView. */
-        backBufferLength: 15,
-
-        /* Live sync in seconds, not fragments. A fragment count means nothing
-           without knowing the segment length, and this playlist's length is
-           not knowable here: six fragments of ten seconds is a sixty second
-           target, so a session fifty seconds behind looked comfortably early
-           and neither the catch up nor the corrective seek ever fired.
-           Measured before this change: buffer 30s, latency 51.5s. These two
-           supersede the *DurationCount options entirely. */
         lowLatencyMode: false,
         liveSyncDuration: 18,
-        liveMaxLatencyDuration: 30,
-
-        /* About six seconds recovered per minute. Exactly 1 removes the
-           mechanism; 1.3 eats the cushion faster than the network refills it. */
-        maxLiveSyncPlaybackRate: 1.1,
-        liveDurationInfinity: true,
-
-        maxBufferLength: 40,
-        maxMaxBufferLength: 60,
-        maxBufferHole: 0.5,
-        nudgeMaxRetry: 10,
-
-        /* ---- The adaptive ladder ----
-
-           These two lines held a Mac session at 637 kbps while a browser tab
-           on the same machine and the same line ran at 3.2 Mbps, and while the
-           Android build never dropped below its top rungs at all.
-
-           The estimate below is only a guess, but it is the guess the very
-           first rung is chosen from, and it was 600 kbps - so every session
-           opened by assuming a 600 kbps line and picking the bottom rung to
-           match. The reported figure was not near that number by coincidence;
-           it was that number.
-
-           The up factor is what then kept it there. A rung is only climbed to
-           when its bitrate fits inside estimate * upFactor, so 0.5 demanded
-           two times headroom for every step up. On a line with jitter - a VPN,
-           in practice - the fast EWMA is dragged below that often enough that
-           the climb never happens, and a session that started at the bottom
-           stays at the bottom for as long as it runs. hls.js itself ships 0.7.
-
-           ExoPlayer does not have this problem on the same network because its
-           bandwidth meter starts from a persisted estimate seeded by network
-           type rather than a hardcoded number, which is why the Android build
-           picks a high rung within seconds.
-
-           Starting at 2 Mbps costs one early down-switch on a line that really
-           is slow, which is over in seconds. Starting at 600 kbps cost the
-           whole session. Falling back stays quick: the down factor is
-           untouched, and a collapsing rung is abandoned on the first evidence,
-           not the second. */
-        abrEwmaDefaultEstimate: 2000000,
+        liveMaxLatencyDuration: 36,
+        liveSyncOnStallIncrease: 1,
+        liveSyncMode: "buffered",
+        maxBufferLength: 32,
+        maxMaxBufferLength: 45,
+        backBufferLength: 12,
+        abrEwmaDefaultEstimate: 1500000,
         abrBandWidthFactor: 0.8,
-        abrBandWidthUpFactor: 0.7,
-        startFragPrefetch: true,
-
-        /* Retry a slow segment rather than tearing the session down. */
-        manifestLoadingTimeOut: 8000,
-        manifestLoadingMaxRetry: 3,
-        manifestLoadingRetryDelay: 500,
-        levelLoadingTimeOut: 10000,
-        levelLoadingMaxRetry: 6,
-        fragLoadingTimeOut: 20000,
-        fragLoadingMaxRetry: 8,
-        fragLoadingRetryDelay: 500
+        startFragPrefetch: true
       });
-      hls.loadSource(streamUrl());
-      hls.attachMedia(video);
-      hls.on(window.Hls.Events.MANIFEST_PARSED, function(){
-        retryCount = 0; netRecovery = 0; mediaRecovery = 0;
-        clearState();
+      hls = engine;
+      function listen(event, callback){
+        engine.on(event, function(_event, data){
+          if(token === session && hls === engine) callback(data);
+        });
+      }
+      listen(Hls.Events.LEVEL_UPDATED, function(data){
+        timing = window.BbgPlayback.liveTiming(data.details);
+        if(!timing) return;
+        // Small rolling-window fluctuations must not reset hls.js's stall allowance.
+        if(baseTarget === null || Math.abs(timing.target - baseTarget) >= 0.75){
+          baseTarget = timing.target;
+          engine.targetLatency = baseTarget;
+          engine.config.liveMaxLatencyDuration = timing.max;
+        }
+      });
+      listen(Hls.Events.MANIFEST_PARSED, function(){
         buildQualityMenu();
-        attemptPlay();
+        attemptPlay(token);
       });
-      hls.on(window.Hls.Events.LEVEL_SWITCHED, function(){
+      listen(Hls.Events.LEVEL_SWITCHED, function(){
         measuredBps = 0;
         updateActiveRate();
         enforceLock();
       });
-      if(window.Hls.Events.LEVELS_UPDATED){
-        hls.on(window.Hls.Events.LEVELS_UPDATED, function(){ buildQualityMenu(true); });
-      }
-      hls.on(window.Hls.Events.FRAG_BUFFERED, function(_e, d){
-        netRecovery = 0; mediaRecovery = 0;
-        /* Real encoded bitrate: bytes delivered over media time covered. */
-        try{
-          var st = d && d.stats, dur = d && d.frag && d.frag.duration;
-          var bytes = st ? (st.total || st.loaded) : 0;
-          if(dur > 0) fragSecs = dur;
-          if(bytes > 0 && dur > 0){
+      listen(Hls.Events.LEVELS_UPDATED, function(){ buildQualityMenu(true); });
+      listen(Hls.Events.FRAG_CHANGED, function(data){ programFragment = data.frag; });
+      listen(Hls.Events.FRAG_BUFFERED, function(data){
+        var frag = data.frag;
+        if(!frag || frag.type !== "main" || frag.sn === "initSegment") return;
+        var dur = data.part ? data.part.duration : frag.duration;
+        var bytes = data.stats ? (data.stats.total || data.stats.loaded) : 0;
+        if(dur > 0){
+          fragSecs = frag.duration;
+          if(bytes > 0){
             var bps = bytes * 8 / dur;
             measuredBps = measuredBps ? (measuredBps * 0.7 + bps * 0.3) : bps;
           }
-        }catch(e){}
+        }
       });
-      hls.on(window.Hls.Events.ERROR, onHlsError);
+      listen(Hls.Events.ERROR, function(data){
+        if(!data.fatal) return;
+        // startLoad cannot retry a master playlist that never loaded.
+        if(played && data.type === Hls.ErrorTypes.NETWORK_ERROR && netRecovery++ < 1){
+          engine.startLoad(-1);
+        } else if(data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecovery++ < 1){
+          engine.recoverMediaError();
+        } else {
+          failWebPlayback(token, true);
+        }
+      });
+      engine.attachMedia(video);
+      engine.loadSource(streamUrl());
     } else if(nativeOk()){
-      /* Fallback only: the system decoder exposes no level list. */
       qMode.textContent = "\u7cfb\u7edf\u89e3\u7801";
-      var mySrc = streamUrl();
-      video.src = mySrc;
-      video.addEventListener("loadedmetadata", function(){
-        if(video.src !== mySrc) return;
-        retryCount = 0; clearState(); attemptPlay();
-      }, {once:true});
-      video.addEventListener("error", function(){
-        if(video.src !== mySrc) return;
-        scheduleRetry("\u76f4\u64ad\u8fde\u63a5\u4e2d\u65ad");
-      }, {once:true});
+      video.src = streamUrl();
+      attemptPlay(token);
     } else {
-      showError("\u8be5\u6d4f\u89c8\u5668\u65e2\u4e0d\u652f\u6301 MSE\uff0c\u4e5f\u4e0d\u652f\u6301\u539f\u751f HLS \u64ad\u653e\u3002");
-      stateTxt.textContent = "\u5f53\u524d\u6d4f\u89c8\u5668\u65e0\u6cd5\u64ad\u653e\u6b64\u76f4\u64ad\u6d41";
+      videoEvents();
+      videoEvents = null;
+      showError("\u6b64\u6d4f\u89c8\u5668\u65e0\u6cd5\u64ad\u653e HLS");
+      stateTxt.textContent = "\u65e0\u6cd5\u64ad\u653e\u6b64\u76f4\u64ad\u6d41";
     }
   }
 
-  /* A fatal error is not always terminal: reattach the loader or flush the
-     buffer in place, twice each, before tearing everything down. */
-  function onHlsError(_evt, data){
-    if(!data || !data.fatal) return;
-    var T = window.Hls.ErrorTypes;
-    if(data.type === T.NETWORK_ERROR && netRecovery < 2){
-      netRecovery++;
-      showLoading("\u7f51\u7edc\u4e2d\u65ad\uff0c\u6b63\u5728\u6062\u590d\u2026");
-      try{ hls.startLoad(); return; }catch(e){}
+  function monitorPlayback(now, edge, target, buffer){
+    if(!videoEvents || document.hidden || autoplayBlocked) return;
+    if(!video.seeking && !video.paused && Math.abs(video.currentTime - lastPosition) >= 0.05){
+      lastProgress = now;
+      if(played && !waiting){
+        if(!healthySince) healthySince = now;
+        if(now - healthySince >= 15000) retryCount = netRecovery = mediaRecovery = 0;
+        if(baseTarget !== null && hls && hls.targetLatency > baseTarget && now - healthySince >= 60000){
+          hls.targetLatency = baseTarget;
+        }
+      }
+    } else if(video.paused || video.seeking){
+      healthySince = 0;
+      if(played && video.paused) lastProgress = now;
     }
-    if(data.type === T.MEDIA_ERROR && mediaRecovery < 2){
-      mediaRecovery++;
-      showLoading("\u89e3\u7801\u5f02\u5e38\uff0c\u6b63\u5728\u81ea\u6108\u2026");
-      try{ hls.recoverMediaError(); return; }catch(e){}
+    lastPosition = video.currentTime;
+    if(now - lastProgress > (played ? 15000 : 32000)){
+      failWebPlayback(session, true);
+      return;
     }
-    destroyHls();
-    scheduleRetry("\u76f4\u64ad\u8fde\u63a5\u4e2d\u65ad");
+    var rate = window.BbgPlayback.catchUpRate({
+      playing:played && !waiting && !video.paused && !video.seeking,
+      edge:edge, target:target, buffer:buffer, rate:video.playbackRate,
+      segment:timing ? timing.segment : 2
+    });
+    if(video.playbackRate !== rate) video.playbackRate = rate;
   }
 
   /* ---------- Audio ---------- */
@@ -1105,26 +1115,35 @@
     statBuf.classList.toggle("thin", isFinite(buf) && buf < 4);
 
     var l = latency(), t = targetLatency();
-    statLat.textContent = isFinite(l) ? ("\u5ef6\u8fdf " + l.toFixed(1) + "s") : "\u5ef6\u8fdf \u2014";
+    monitorPlayback(performance.now(), l, t, buf);
+    var wall = window.BbgPlayback.programDelay(programFragment, video.currentTime, Date.now());
+    var value = Number.isFinite(wall) ? wall : l;
+    statLat.textContent = Number.isFinite(value) ? (Number.isFinite(wall) ? "节目延迟 " : "距直播边缘 ") + value.toFixed(1) + "s" : "延迟 —";
     statLat.classList.toggle("catching", video.playbackRate > 1.01);
-    var tip = "\u5f53\u524d\u753b\u9762\u8ddd\u79bb\u76f4\u64ad\u8fb9\u7f18\u7684\u771f\u5b9e\u65f6\u95f4\u5dee\n\u76ee\u6807 " + t.toFixed(1) + "s";
-    if(fragSecs) tip += "\n\u5206\u7247\u65f6\u957f " + fragSecs.toFixed(1) + "s";
-    tip += "\n\u500d\u901f " + video.playbackRate.toFixed(2) + "\u00d7";
+    var tip = "距直播边缘 " + (Number.isFinite(l) ? l.toFixed(1) + "s" : "—") +
+      "\n目标 " + t.toFixed(1) + "s";
+    if(fragSecs) tip += "\n分片 " + fragSecs.toFixed(1) + "s";
+    if(timing) tip += "\n直播窗口 " + timing.window.toFixed(1) + "s";
+    tip += "\n倍速 " + video.playbackRate.toFixed(2) + "×";
     statLat.title = tip;
-
-    var behind = isFinite(l) && l > t + 8;
+    var behind = Number.isFinite(l) && l > t + 8;
     liveBtn.classList.toggle("behind", behind);
-    liveTxt.textContent = behind ? "\u56de\u5230\u76f4\u64ad" : "LIVE";
+    liveTxt.textContent = behind ? "回到直播" : "LIVE";
 
     updateActiveRate();
   }, 1000);
 
-  /* Coming back to a backgrounded tab, the picture can be far behind. */
   document.addEventListener("visibilitychange", function(){
-    if(document.hidden) return;
-    if(NAT && NAT.active()){ NAT.live(); return; }
-    var l = latency();
-    if(isFinite(l) && l > targetLatency() + 10) jumpToLive();
+    if(document.hidden || (NAT && NAT.active())) return;
+    lastProgress = performance.now();
+    lastPosition = video.currentTime;
+    healthySince = 0;
+    if(video.paused || video.seeking) return;
+    var e = liveEdge();
+    if(Number.isFinite(e) && e > video.currentTime + 1 &&
+       latency() > targetLatency() + 10 && bufferAhead() < 2){
+      video.currentTime = e;
+    }
   });
 
   /* ---------- Clocks and market sessions ----------
