@@ -117,7 +117,6 @@
   var retryCount = 0, netRecovery = 0, mediaRecovery = 0;
   var session = 0, videoEvents = null;
   var lastProgress = 0, lastPosition = NaN, healthySince = 0;
-  var startupCapped = false;
   var played = false, waiting = false, autoplayBlocked = false, systemFallback = false;
   var timing = null, baseTarget = null, programFragment = null;
   var measuredBps = 0;
@@ -579,10 +578,6 @@
         } else {
           var idx = parseInt(v, 10), lv = hls.levels[idx];
           lockedHeight = (lv && lv.height) || null;
-          if(startupCapped){
-            hls.autoLevelCapping = -1;
-            startupCapped = false;
-          }
           applyLevel(idx, true);
           savePref(lv && lv.height ? String(lv.height) : "auto");
         }
@@ -821,7 +816,7 @@
     resetQuality();
     measuredBps = 0; fragSecs = 0; timing = null; programFragment = null; baseTarget = null;
     lastProgress = performance.now(); healthySince = 0; lastPosition = NaN;
-    played = false; waiting = false; autoplayBlocked = false; startupCapped = false;
+    played = false; waiting = false; autoplayBlocked = false;
     netRecovery = 0; mediaRecovery = 0;
     forcedMute = false;
     video.muted = !wantSound;
@@ -895,12 +890,6 @@
       });
       listen(Hls.Events.MANIFEST_PARSED, function(){
         buildQualityMenu();
-        if(lockedHeight === null && engine.levels.length > 1){
-          // Prevent ABR from trying several renditions of the same fragment
-          // before the decoder has a single playable frame.
-          engine.autoLevelCapping = engine.minAutoLevel;
-          startupCapped = true;
-        }
         engine.startLoad();
         attemptPlay(token);
       });
@@ -965,11 +954,6 @@
       if(played && video.paused) lastProgress = now;
     }
     lastPosition = video.currentTime;
-    if(startupCapped && hls && played &&
-       (buffer >= 4 || (healthySince && now - healthySince >= 8000))){
-      hls.autoLevelCapping = -1;
-      startupCapped = false;
-    }
     if(now - lastProgress > (played ? 15000 : 32000)){
       failWebPlayback(session, true);
       return;
