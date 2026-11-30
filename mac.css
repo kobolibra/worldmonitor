@@ -1,0 +1,276 @@
+/* The video sits beneath WKWebView in the native shell. Keep the stage clear. */
+.mac-chrome {
+  --mac-surface: #151619;
+  --mac-panel: #1e2024;
+  --mac-ink: #eeeff2;
+  --mac-secondary: #a9abb4;
+  --mac-line: #34363d;
+  --mac-focus: #f1945c;
+  background: #0b0c0e;
+}
+.mac-chrome body { background: #0b0c0e; }
+.mac-chrome .ambient { display: none; }
+.mac-chrome .app { animation: none; }
+.mac-chrome .bar,
+.mac-chrome .rail {
+  background: var(--mac-surface);
+  color: var(--mac-secondary);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.mac-chrome .bar {
+  height: 42px;
+  gap: 18px;
+  padding: 0 16px 0 85px;
+  flex-wrap: nowrap;
+  border-bottom: 1px solid #2a2b31;
+}
+.mac-chrome .bar::after,
+.mac-chrome .brand .mark,
+.mac-chrome .brand .sep,
+.mac-chrome .brand .sub { display: none; }
+.mac-chrome .brand h1 {
+  color: var(--mac-ink);
+  font: 650 13px/1 var(--font);
+  letter-spacing: 0;
+}
+.mac-chrome .clocks { gap: 18px; align-items: center; }
+.mac-chrome .clock { flex-direction: row; align-items: center; gap: 6px; }
+.mac-chrome .clock .tz {
+  color: var(--mac-secondary);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: .07em;
+}
+.mac-chrome .clock time {
+  color: var(--mac-ink);
+  font: 500 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0;
+}
+.mac-chrome .clock .session {
+  width: 4px;
+  height: 4px;
+  border: 0;
+  border-radius: 50%;
+  padding: 0;
+  font-size: 0;
+  background: #646775;
+}
+.mac-chrome .clock .session.on { background: #77d7a4; }
+.mac-chrome .clock .session.pre { background: #f1945c; }
+
+.mac-chrome .rail {
+  display: grid;
+  grid-template-columns: minmax(114px, 1fr) auto minmax(114px, 1fr);
+  min-height: 54px;
+  padding: 8px 14px;
+  gap: 10px;
+  flex-wrap: nowrap;
+  border-top: 1px solid #2a2b31;
+  letter-spacing: 0;
+}
+.mac-chrome .rail > .sep-dot,
+.mac-chrome .rail > .keys,
+.mac-chrome .rail > #statRate,
+.mac-chrome .rail > #statBuf,
+.mac-chrome .rail > #statLat,
+.mac-chrome .rail > .spacer { display: none; }
+.mac-chrome .mac-playback,
+.mac-chrome .mac-signal,
+.mac-chrome .mac-actions { display: flex; align-items: center; flex: none; }
+.mac-chrome .mac-playback { gap: 4px; justify-self: start; }
+.mac-chrome .mac-signal { gap: 4px; justify-self: center; }
+.mac-chrome .mac-signal > .qsel { border-left: 1px solid var(--mac-line); padding-left: 4px; }
+.mac-chrome .live {
+  min-height: 30px;
+  border: 0;
+  border-radius: 6px;
+  padding: 0 8px;
+  background: transparent;
+  color: #8adcb3;
+  font-size: 10.5px;
+  letter-spacing: .06em;
+}
+.mac-chrome .live .dot { width: 6px; height: 6px; animation: none; }
+.mac-chrome .live.pending { color: var(--mac-secondary); }
+.mac-chrome .live.pending .dot { background: #878992; }
+.mac-chrome .live.behind { color: #f5ad82; letter-spacing: 0; }
+.mac-chrome .live.behind .dot { background: #f1945c; }
+.mac-chrome .live:enabled { cursor: pointer; }
+.mac-chrome .live:enabled:hover { background: #292b30; }
+
+.mac-chrome .mac-actions { gap: 6px; justify-self: end; }
+.mac-chrome .mac-hide#fsBtn { display: inline-flex !important; }
+.mac-chrome :is(.mac-icon, #fsBtn) {
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--mac-ink);
+  background: transparent;
+  cursor: pointer;
+  padding: 0;
+  margin: 0;
+}
+.mac-chrome #fsBtn { justify-content: center; }
+.mac-chrome .mac-icon svg,
+.mac-chrome #fsBtn svg { width: 18px; height: 18px; opacity: 1; }
+.mac-chrome #fsTxt { display: none; }
+.mac-chrome .mac-primary {
+  background: #2b2d33;
+  border-color: #383a42;
+}
+.mac-chrome :is(.mac-icon, #fsBtn):hover:not(:disabled) { background: #353740; }
+.mac-chrome .mac-icon:disabled { cursor: default; color: #666973; }
+.mac-chrome .mac-icon[aria-pressed="true"],
+.mac-chrome .mac-icon[aria-expanded="true"] { background: #39312e; color: #ffc4a0; }
+.mac-chrome .mac-icon .icon-off,
+.mac-chrome .mac-icon.is-off .icon-on { display: none; }
+.mac-chrome .mac-icon.is-off .icon-off { display: block; }
+.mac-chrome .mac-volume {
+  margin: 0 5px 0 2px;
+  width: 60px;
+  height: 22px;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+.mac-chrome .mac-volume::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 10px;
+  background: linear-gradient(to right, #c7c9d1 0 var(--level, 100%), #444650 var(--level, 100%) 100%);
+}
+.mac-chrome .mac-volume::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 10px;
+  margin-top: -3.5px;
+  border-radius: 50%;
+  background: #f6f6fa;
+}
+
+.mac-chrome .q-btn {
+  min-height: 32px;
+  gap: 7px;
+  padding: 0 9px;
+  margin: 0;
+  border-radius: 7px;
+  font-size: 11.5px;
+  letter-spacing: 0;
+  color: var(--mac-secondary);
+}
+.mac-chrome .q-btn .q-mode,
+.mac-chrome #sName,
+.mac-chrome #qRes { color: var(--mac-ink); }
+.mac-chrome #sBtn .q-mode { color: var(--mac-secondary); }
+.mac-chrome .q-btn .q-thin { height: 10px; opacity: .22; }
+.mac-chrome .q-btn .q-chev { color: #d2d3da; opacity: .75; }
+.mac-chrome .q-btn:disabled .q-chev { opacity: 0; }
+.mac-chrome .rail .q-pop {
+  bottom: calc(100% + 11px);
+  padding: 7px;
+  background: var(--mac-panel);
+  border: 1px solid var(--mac-line);
+  border-radius: 10px;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: 0 12px 30px #0008;
+}
+.mac-chrome .rail .q-head { letter-spacing: 0; font-size: 11px; }
+.mac-chrome .rail .q-rate { color: var(--mac-secondary); letter-spacing: 0; }
+.mac-chrome .rail .q-item { border-radius: 6px; }
+.mac-chrome .rail .q-item[aria-selected="true"] { background: #333239; }
+.mac-chrome .rail .q-pop.mac-details {
+  left: auto;
+  right: 0;
+  width: 230px;
+  padding: 13px;
+}
+.mac-details-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+}
+.mac-details-head strong { color: var(--mac-ink); font-size: 12px; font-weight: 650; }
+.mac-details-head span { color: var(--mac-secondary); font-size: 10px; }
+.mac-details dl div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 9px;
+  border-top: 1px solid var(--mac-line);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+.mac-details dl div:first-child { margin-top: 0; }
+.mac-details dt { color: var(--mac-secondary); }
+.mac-details dd {
+  color: var(--mac-ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.mac-chrome :focus-visible { outline: 2px solid var(--mac-focus); outline-offset: 2px; }
+
+.mac-chrome .state {
+  max-width: min(360px, calc(100% - 32px));
+  padding: 20px;
+  gap: 11px;
+  border-radius: 12px;
+  border-color: #41434c;
+  background: #1a1b20;
+  box-shadow: 0 12px 28px #0007;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.mac-chrome .stateText { color: var(--mac-ink); letter-spacing: 0; }
+.mac-chrome .stateSub { color: var(--mac-secondary); overflow-wrap: anywhere; }
+.mac-chrome .spinner { width: 20px; height: 20px; border-width: 2px; }
+.mac-chrome .mac-float-note:not([hidden]) {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  background: #0b0c0e;
+  color: var(--mac-secondary);
+  font-size: 13px;
+}
+.mac-chrome .mac-float-note svg { width: 34px; height: 34px; color: #7f828b; }
+.mac-chrome .mac-float-note button {
+  border: 1px solid var(--mac-line);
+  border-radius: 6px;
+  background: var(--mac-surface);
+  color: var(--mac-ink);
+  font: inherit;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.mac-chrome .mac-float-note button:hover { background: var(--mac-panel); }
+
+.mac-chrome body.cinema .bar { padding-left: 16px; }
+.mac-chrome body.cinema .bar,
+.mac-chrome body.cinema .rail { background: #151619ed; }
+.mac-chrome body.cinema .rail { padding: 8px 14px; }
+.mac-chrome body.cinema.idle :is(.bar, .rail) { visibility: hidden; }
+
+@media (max-width: 860px) {
+  .mac-chrome .clock { gap: 5px; }
+  .mac-chrome .clocks { gap: 10px; }
+}
+@media (max-width: 760px) {
+  .mac-chrome .mac-volume { width: 44px; }
+}
+@media (max-width: 660px) {
+  .mac-chrome .rail { column-gap: 6px; padding-inline: 9px; }
+  .mac-chrome #sBtn .q-mode,
+  .mac-chrome #sBtn .q-thin,
+  .mac-chrome #qBtn .q-thin,
+  .mac-chrome #qRes { display: none; }
+  .mac-chrome .mac-actions { gap: 3px; }
+  .mac-chrome .mac-signal { gap: 2px; }
+}

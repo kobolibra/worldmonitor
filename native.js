@@ -32,13 +32,15 @@
       if((e.key||"").toLowerCase()==="p"){
         var tag=(document.activeElement&&document.activeElement.tagName)||"";
         if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT")return;
-        e.preventDefault();post({a:"pip"});
+        if(window.__bbgNative.togglePiP()) e.preventDefault();
       }
     });
   }
   if(!post)return;
 
   var api=null,live=false,disabled=false,session=0,currentUrl=null,failedUrl=null,tracks=[],lockedH=null,muted=false,paused=false;
+  var volume=1,pip=false;
+  var stageObserver=shell==="mac"&&window.ResizeObserver ? new ResizeObserver(sendRect) : null;
   var latency=NaN,edge=NaN,target=18,lastRect="",bar=null,btnPlay=null,btnMute=null,fillEl=null,knobEl=null;
   var badge=null,badgeTimer=null,badgeState=null;
   /* Kept as a mechanism rather than deleted: a shell can legitimately offer a
@@ -129,11 +131,14 @@
   /* Cinema mode, hiding the bars and a fullscreen transition all change the
      stage without firing a resize, and they also change the rail this bar has
      to clear. */
-  setInterval(function(){sendRect();placeBar();},400);
+  if(!stageObserver) setInterval(function(){sendRect();placeBar();},400);
 
   function button(icon,label,fn){var b=document.createElement("button");b.type="button";b.tabIndex=-1;b.innerHTML=icon;b.title=label;b.setAttribute("aria-label",label);b.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();fn();});return b;}
 
   function sync(){
+    if(window.__bbgMacChrome){
+      window.__bbgMacChrome.updatePlayback({paused:paused, muted:muted, volume:volume, pip:pip});
+    }
     if(btnPlay){btnPlay.innerHTML=paused?PLAY:PAUSE;btnPlay.title=paused?"\u64ad\u653e":"\u6682\u505c";}
     if(btnMute){btnMute.innerHTML=muted?MUTED:SOUND;btnMute.title=muted?"\u53d6\u6d88\u9759\u97f3":"\u9759\u97f3";}
     syncBadge();
@@ -147,7 +152,7 @@
   }
 
   function buildBar(){
-    if(bar||!api||!api.screen)return;bar=document.createElement("div");bar.className="nbar";
+    if(window.__bbgMacChrome||bar||!api||!api.screen)return;bar=document.createElement("div");bar.className="nbar";
     btnPlay=button(PAUSE,"\u64ad\u653e / \u6682\u505c",function(){post({a:"toggle"});});
     var track=document.createElement("div");track.className="ntrack";track.title="\u76f4\u64ad\u4e0d\u53ef\u62d6\u52a8\uff1b\u70b9\u4e00\u4e0b\u56de\u5230\u76f4\u64ad";
     var rail=document.createElement("div");rail.className="nrail";fillEl=document.createElement("div");fillEl.className="nfill";knobEl=document.createElement("div");knobEl.className="nknob";rail.appendChild(fillEl);rail.appendChild(knobEl);track.appendChild(rail);
@@ -173,7 +178,7 @@
      pointer-events:none throughout: Enter on the focused picture already
      toggles playback, and this must not become a second target. */
   function buildBadge(){
-    if(badge||!api||!api.screen)return;
+    if(window.__bbgMacChrome||badge||!api||!api.screen)return;
     badge=document.createElement("div");badge.className="nbadge";badge.setAttribute("aria-hidden","true");badge.innerHTML=PAUSE;badgeState=false;
     api.screen.appendChild(badge);
     api.screen.addEventListener("focus",function(){flashBadge();});
@@ -199,8 +204,19 @@
     if(!live||!api||!api.screen||!api.screen.contains(e.target))return;
     try{if(e.target.closest("button,a,input,select,textarea,[role='button'],#state,.nbar"))return;}catch(x){}
     e.preventDefault();e.stopPropagation();
-    if(muted){muted=false;post({a:"mute",on:false});api.screen.classList.remove("mutedState");sync();return;}
-    post({a:"toggle"});
+    if(muted){
+      if(shell==="mac"){
+        api.rememberSound(true);
+        window.__bbgNative.setMuted(false);
+      } else {
+        muted=false;
+        post({a:"mute",on:false});
+        sync();
+      }
+      api.screen.classList.remove("mutedState");
+      return;
+    }
+    window.__bbgNative.togglePlay();
   },true);
 
   function markQuality(){var v=lockedH?String(lockedH):"auto";[].slice.call(api.qList.querySelectorAll(".q-item")).forEach(function(b){b.setAttribute("aria-selected",b.getAttribute("data-level")===v?"true":"false");});api.qMode.textContent=lockedH?lockedH+"p":"\u81ea\u52a8";api.qSrc.textContent=lockedH?"\u5df2\u9501\u5b9a":"\u81ea\u9002\u5e94";api.qFoot.hidden=true;}
@@ -223,10 +239,16 @@
     latency=typeof d.lat==="number"&&Number.isFinite(d.lat)?d.lat:NaN;
     edge=Number.isFinite(d.edge)?d.edge:(d.true?NaN:latency);
     target=Number.isFinite(d.target)&&d.target>0?d.target:18;
+    if(Number.isFinite(d.volume)) volume=Math.max(0,Math.min(1,d.volume));
+    if(typeof d.pip==="boolean") pip=d.pip;
     api.statLat.textContent=Number.isFinite(latency)?(d.true?"节目延迟 ":"距直播边缘 ")+latency.toFixed(1)+"s":"延迟 —";
     api.statLat.title="距直播边缘 "+(Number.isFinite(edge)?edge.toFixed(1)+"s":"—")+"\n目标 "+target.toFixed(1)+"s";
     api.statLat.classList.toggle("catching",d.rate>1.01);
     var behind=Number.isFinite(edge)&&edge>(target+8);api.liveBtn.classList.toggle("behind",behind);api.liveTxt.textContent=behind?"\u56de\u5230\u76f4\u64ad":"LIVE";api.qRes.textContent=d.h?(d.w||"?")+"\u00d7"+d.h:"\u2014";sync();
+    if(window.__bbgMacChrome){
+      window.__bbgMacChrome.updatePlayback({behind:behind});
+      window.__bbgMacChrome.updateSignal({bitrate:d.bps, buffer:buf, delay:d.true?latency:NaN, edge:edge});
+    }
   }
 
   window.__bbgNativeEvent=function(json){
@@ -236,10 +258,16 @@
     else if(d.t==="playing"){api.clearState();lastRect="";sendRect();placeBar();}
     else if(d.t==="tracks"){tracks=(d.list||[]).filter(function(t){return t&&t.h;}).sort(function(a,b){return b.h-a.h;});buildQuality();}
     else if(d.t==="stats")onStats(d);
+    else if(d.t==="pip"){pip=!!d.on;sync();}
     else if(d.t==="error")api.scheduleRetry("\u76f4\u64ad\u8fde\u63a5\u4e2d\u65ad",d.msg||"");
     else if(d.t==="fallback"){
       // The web decoder takes over this feed. A different feed gets a fresh attempt.
       failedUrl=currentUrl;disabled=d.permanent===true;live=false;document.documentElement.classList.remove("native");post({a:"stop"});
+      if(stageObserver) stageObserver.disconnect();
+      if(window.__bbgMacChrome){
+        window.__bbgMacChrome.updatePlayback({native:false, pip:false, behind:false, decoder:"WebKit"});
+        window.__bbgMacChrome.updateSignal({});
+      }
       if(badgeTimer){clearTimeout(badgeTimer);badgeTimer=null;}
       [bar,badge].forEach(function(x){if(x&&x.parentNode)x.parentNode.removeChild(x);});
       bar=badge=null;btnPlay=btnMute=fillEl=knobEl=null;badgeState=null;
@@ -256,14 +284,46 @@
       api.video.style.display="none";
       tracks=[];lockedH=null;lastRect="";paused=false;latency=edge=NaN;target=18;
       api.qBtn.disabled=true;api.qMode.textContent="\u81ea\u52a8";api.qRes.textContent="\u2014";
-      buildBar();buildBadge();post({a:"play",url:url,muted:!api.wantSound(),session:session});sendRect();return true;
+      muted=!api.wantSound();volume=api.volume();pip=false;
+      buildBar();buildBadge();
+      var request={a:"play",url:url,muted:muted,session:session};
+      if(shell==="mac") request.volume=volume;
+      post(request);
+      if(shell==="mac"){
+        post({a:"volume",v:volume});
+        if(window.__bbgMacChrome){
+          window.__bbgMacChrome.updatePlayback({native:true, pip:false, behind:false, decoder:"AVPlayer"});
+          window.__bbgMacChrome.updateSignal({});
+          sync();
+        }
+      }
+      if(stageObserver) stageObserver.observe(api.screen);
+      sendRect();return true;
     },
     active:function(){return live;},
     canStart:function(url){return !disabled&&url!==failedUrl;},
     live:function(){if(!live)return false;post({a:"live"});return true;},
-    togglePlay:function(){if(!live)return false;post({a:"toggle"});return true;},
-    toggleMute:function(){if(!live)return false;post({a:"mute",on:!muted});return true;},
-    setMuted:function(on){if(!live)return false;post({a:"mute",on:!!on});return true;},
+    togglePlay:function(){
+      if(!live)return false;
+      post({a:"toggle"});
+      if(shell==="mac"){paused=!paused;sync();}
+      return true;
+    },
+    toggleMute:function(){return this.setMuted(!muted);},
+    setMuted:function(on){
+      if(!live)return false;
+      post({a:"mute",on:!!on});
+      if(shell==="mac"){muted=!!on;api.screen.classList.toggle("mutedState",muted);sync();}
+      return true;
+    },
+    setVolume:function(value){
+      if(!live||shell!=="mac")return false;
+      volume=value;post({a:"volume",v:value});sync();return true;
+    },
+    togglePiP:function(){
+      if(!live||shell!=="mac")return false;
+      post({a:"pip"});return true;
+    },
     extraSources:EXTRA
   };
 })();
