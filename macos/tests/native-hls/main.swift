@@ -103,14 +103,13 @@ func waitUntil(_ name: String, timeout: Double, _ condition: () -> Bool) {
 
 waitUntil("decoded first HLS frame", timeout: 18) { started }
 let firstFrame = monotonicSeconds() - startAt
-let firstTimeline = NativeLivePlayback.Timeline(item: item)
+waitUntil("continuous startup playback and live timeline", timeout: 8) {
+	player.timeControlStatus == .playing && frames >= 12 && item.duration.isIndefinite
+}
+let playbackTimeline = NativeLivePlayback.Timeline(item: item)
 let programDelay = item.currentDate().map { Date().timeIntervalSince($0) }
 print(String(format: "NATIVE %@ first-frame=%.2fs seekable-offset=%.2fs seekable-window=%.2fs program-delay=%.2fs",
-			 profile, firstFrame, firstTimeline.edge ?? -1, firstTimeline.window ?? -1, programDelay ?? -1))
-guard firstTimeline.window != nil else { fail("fixture did not open as live HLS") }
-waitUntil("continuous startup playback", timeout: 8) {
-	player.timeControlStatus == .playing && frames >= 12
-}
+			 profile, firstFrame, playbackTimeline.edge ?? -1, playbackTimeline.window ?? -1, programDelay ?? -1))
 
 let pausedPosition = item.currentTime().seconds
 player.pause()
