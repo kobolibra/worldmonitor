@@ -4,7 +4,7 @@
   if(window.__bbgShell !== "mac") return;
 
   var ids = ["macPlay", "macMute", "macVolume", "macPiP", "macSignal", "macDetails",
-    "macDecoder", "macProgram", "macEdge", "macBuffer", "macBitrate", "macFloatNote",
+    "macDecoder", "macProgram", "macEdgeTitle", "macEdge", "macBuffer", "macBitrate", "macFloatNote",
     "macReturn", "liveBtn", "liveTxt", "macSignalSlot", "sBtn", "qBtn", "fsBtn"];
   var el = {};
   ids.forEach(function(id){ el[id] = document.getElementById(id); });
@@ -51,6 +51,7 @@
   function seconds(value){ return Number.isFinite(value) ? value.toFixed(1) + " s" : "—"; }
   function updateSignal(signal){
     el.macProgram.textContent = seconds(signal.delay);
+    el.macEdgeTitle.textContent = signal.edgeKind === "seekable" ? "距可跳转直播点" : "距直播边缘";
     el.macEdge.textContent = seconds(signal.edge);
     el.macBuffer.textContent = seconds(signal.buffer);
     var bitrate = signal.bitrate;
