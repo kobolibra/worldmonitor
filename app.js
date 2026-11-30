@@ -22,6 +22,7 @@
   /* Present only inside our own shells; null in a browser tab. */
   var NAT = null;
   try{ NAT = window.__bbgNative || null; }catch(e){}
+  var MAC = window.__bbgMacChrome || null;
   if(NAT && NAT.extraSources) SOURCES = SOURCES.concat(NAT.extraSources);
 
   function sourceById(id){
@@ -103,9 +104,7 @@
   var qBtn = $("qBtn"), qMode = $("qMode"), qRes = $("qRes");
   var qMenu = $("qMenu"), qList = $("qList"), qFoot = $("qFoot"), qSrc = $("qSrc");
 
-  /* Fullscreen is the only playback control that needs a button of its own.
-     Play, pause and mute already exist as dedicated keys on every remote and
-     keyboard, so putting them on the rail would only add clutter. */
+  /* Fullscreen is shared by the television rail and the Mac controls. */
   var fsBtn = $("fsBtn"), fsTxt = $("fsTxt");
 
   /* The layer that holds the header, the picture and the rail. This is what
@@ -138,15 +137,21 @@
   function nativeOk(){ return !!video.canPlayType("application/vnd.apple.mpegurl"); }
 
   function showLoading(text, sub){
+    if(MAC) MAC.updatePlayback({phase: /缓冲/.test(text) ? "buffering" : "connecting"});
     stateEl.hidden = false; stateEl.classList.remove("error");
     stateTxt.textContent = text; stateSub.textContent = sub || "";
     setTitle(retryCount ? "\u91cd\u8fde\u4e2d" : "");
   }
   function showError(sub){
+    if(MAC) MAC.updatePlayback({phase:"error"});
     stateEl.hidden = false; stateEl.classList.add("error");
     stateSub.textContent = sub || ""; setTitle("\u91cd\u8fde\u4e2d");
   }
   function clearState(){
+    if(MAC){
+      MAC.updatePlayback({phase:"playing"});
+      wake();
+    }
     stateEl.hidden = true; stateEl.classList.remove("error");
     stateTxt.textContent = ""; stateSub.textContent = ""; setTitle("");
   }
@@ -212,7 +217,11 @@
         items[n].focus();
       } else if(k === "Home"){ e.preventDefault(); items[0].focus(); }
       else if(k === "End"){ e.preventDefault(); items[items.length - 1].focus(); }
-      else if(k === "Escape" || k === "Tab"){ e.preventDefault(); closeMenu(btn, pop); btn.focus(); }
+      else if(k === "Escape" || k === "Tab"){
+        if(k === "Escape" || !MAC) e.preventDefault();
+        closeMenu(btn, pop);
+        btn.focus();
+      }
     });
   }
   wireMenu(sBtn, sMenu, sList);
@@ -297,7 +306,9 @@
   function sleep(){
     if(!inCinema()) return;
     /* An open menu is an active conversation; never pull it out from under. */
-    if(!qMenu.hidden || !sMenu.hidden) return;
+    if(!qMenu.hidden || !sMenu.hidden || (MAC && !MAC.canHideControls())) return;
+    // A keyboard-focused slider should stay reachable while it is adjusted.
+    if(MAC && document.activeElement && document.activeElement.matches(".rail :focus-visible")) return;
     var a = document.activeElement;
     if(isCtrl(a)){
       /* With a remote, focus lives on a control permanently, so refusing to
@@ -359,6 +370,8 @@
   function setCinema(on){
     body.classList.toggle("cinema", !!on);
     fsTxt.textContent = on ? "\u9000\u51fa\u5168\u5c4f" : "\u5168\u5c4f";
+    fsBtn.setAttribute("aria-label", fsTxt.textContent);
+    fsBtn.title = fsTxt.textContent + "（F）";
     wake();
     /* Get out of the way immediately rather than after the usual idle delay,
        and move the cursor off the button that was just pressed and onto the
@@ -730,7 +743,7 @@
     try{ video.currentTime = e; }catch(err){}
     video.play().catch(noop);
   }
-  liveBtn.addEventListener("click", function(){ if(liveBtn.classList.contains("behind")) jumpToLive(); });
+  liveBtn.addEventListener("click", function(){ if(MAC || liveBtn.classList.contains("behind")) jumpToLive(); });
 
   /* ---------- Starting playback with sound ----------
      Ask for what the viewer actually wants, then deal with a refusal, rather
@@ -776,6 +789,8 @@
     savePref: savePref,
     pref: function(){ return prefQuality; },
     wantSound: function(){ return wantSound; },
+    volume: function(){ return video.volume; },
+    rememberSound: saveSound,
     /* Used only when the native player gives up: start the same source again
        through hls.js rather than leaving a black screen behind. */
     restart: function(){ retryCount = 0; playHls(); }
@@ -824,6 +839,7 @@
     screenEl.classList.toggle("mutedState", video.muted);
 
     if(NAT && NAT.start(streamUrl(), NATIVE_API)) return;
+    if(MAC) MAC.updatePlayback({native:false, pip:false, decoder:"WebKit", paused:false, behind:false, volume:video.volume, muted:video.muted});
 
     function onPlaying(){
       if(token !== session) return;
@@ -835,6 +851,7 @@
     }
     function onWaiting(){
       if(token !== session) return;
+      if(MAC && played && !video.paused) MAC.updatePlayback({phase:"buffering"});
       waiting = true;
       healthySince = 0;
       if(video.playbackRate > 1) video.playbackRate = 1;
@@ -975,6 +992,38 @@
     screenEl.classList.toggle("mutedState", video.muted);
     try{ if(!video.muted) localStorage.setItem("bbg.volume", String(video.volume)); }catch(e){}
   });
+  function toggleMacPlayback(){
+    if(NAT && NAT.togglePlay()) return;
+    if(video.paused) video.play().catch(noop); else video.pause();
+  }
+  function setMacMuted(muted){
+    saveSound(!muted);
+    forcedMute = false;
+    if(NAT && NAT.setMuted(muted)) return;
+    video.muted = muted;
+  }
+  if(MAC){
+    video.controls = false;
+    function syncWebControls(){
+      if(NAT && NAT.active()) return;
+      MAC.updatePlayback({paused:video.paused, muted:video.muted, volume:video.volume});
+    }
+    ["volumechange", "play", "pause"].forEach(function(event){
+      video.addEventListener(event, syncWebControls);
+    });
+    MAC.bind({
+      play:toggleMacPlayback,
+      mute:setMacMuted,
+      volume:function(value, muted){
+        try{ localStorage.setItem("bbg.volume", String(value)); }catch(e){}
+        video.volume = value;
+        if(NAT) NAT.setVolume(value);
+        if(value > 0 && muted) setMacMuted(false);
+      },
+      pip:function(){ if(NAT) NAT.togglePiP(); }
+    });
+    MAC.updatePlayback({volume:video.volume});
+  }
   function unmute(){
     if(NAT && NAT.active()){
       forcedMute = false;
@@ -991,7 +1040,8 @@
     video.play().catch(noop);
     hintEl.classList.remove("show");
   }
-  screenEl.addEventListener("click", function(){
+  screenEl.addEventListener("click", function(e){
+    if(e.target.closest("button")) return;
     /* A click on the picture is also a request to point at it. */
     focusScreen();
     unmute();
@@ -1031,6 +1081,7 @@
 
     var tag = (document.activeElement && document.activeElement.tagName) || "";
     var onButton = (tag === "BUTTON" || tag === "A" || tag === "INPUT");
+    if(MAC && (tag === "INPUT" || k.indexOf("arrow") === 0)) return;
 
     if(k === "arrowleft" || k === "arrowright"){
       e.preventDefault();
@@ -1068,6 +1119,7 @@
     }
     /* Remembered, so the choice survives a reload and a source change. */
     if(k === "m" || k === "audiovolumemute"){
+      if(MAC){ setMacMuted(!MAC.isMuted()); return; }
       if(onNative){ NAT.toggleMute(); return; }
       if(video.muted) unmute();
       else { video.muted = true; forcedMute = false; saveSound(false); }
@@ -1135,6 +1187,10 @@
     var behind = Number.isFinite(l) && l > t + 8;
     liveBtn.classList.toggle("behind", behind);
     liveTxt.textContent = behind ? "回到直播" : "LIVE";
+    if(MAC){
+      MAC.updatePlayback({behind:behind, paused:video.paused, decoder:hls ? "hls.js" : "WebKit"});
+      MAC.updateSignal({bitrate:bps, buffer:buf, delay:wall, edge:l});
+    }
 
     updateActiveRate();
   }, 1000);
@@ -1264,6 +1320,7 @@
       var s = sessionOf(c.zone);
       c.sesEl.textContent = s.t;
       c.sesEl.className = "session " + s.c;
+      if(MAC) c.boxEl.title = s.t;
     });
   }
   tickClocks();
