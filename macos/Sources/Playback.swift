@@ -41,11 +41,8 @@ struct PlaybackSample {
 	var pinned: Bool
 	/// Whether reopening the master is possible at all.
 	var canDropPin: Bool
-	/// True end-to-end latency from AVPlayerItem.currentDate(), or nil
-	/// when the feed does not publish the tag or the clock is not usable.
-	/// Always larger than or equal to behindLive; the difference is the
-	/// CDN and packaging delay that the edge distance cannot see.
-	var trueLatency: Double?
+	/// Duration of the last seekable range, if the player exposes it.
+	var liveWindow: Double?
 }
 
 /// The tuning. Every value here has a counterpart in the Android build.
@@ -110,10 +107,9 @@ struct PlaybackTuning {
 	var stallResumeCeiling = 12.0
 	/// A pinned rung that has starved this long is the suspect, not the path.
 	var pinnedDegradeAfter = 8.0
-	/// Matches MAX_LIVE_SPEED on Android.
-	var catchUpRate = 1.1
+	var catchUpRate = 1.08
 	/// How far past the target offset to tolerate before helping.
-	var catchUpTrigger = 6.0
+	var catchUpTrigger = 3.0
 	/// Stop helping once the offset is back within this of the target.
 	var catchUpRelease = 1.5
 	/// Never speed up without this much buffered: spending a cushion that is
@@ -164,24 +160,33 @@ final class PlaybackGovernor {
 		holding = false
 	}
 
-	/// One tick. `now` is a monotonic-enough seconds value supplied by the
-	/// caller, so the decisions stay a pure function of their inputs.
+	/// Clamp the drift target to the range the live playlist actually offers.
+	func effectiveTarget(window: Double?) -> Double {
+		guard let window = window, window.isFinite, window > 0 else { return tuning.targetOffset }
+		return min(tuning.targetOffset, window)
+	}
+
+	/// One tick, using the caller's monotonic clock.
 	func decide(_ s: PlaybackSample, now: Double) -> PlaybackAction {
 		if s.viewerPaused {
 			holding = false
-			return endCatchUpIfNeeded(now: now, force: true)
+			return endCatchUpIfNeeded(now: now)
 		}
 
 		if holding {
 			// A pin that starves is the pin's fault first. Giving up the whole
 			// native path over a quality preference is far too large a
 			// response, and holding a still frame indefinitely is no better.
+			let ahead = s.bufferedAhead ?? 0
+			if ahead >= tuning.rebufferCushion || (s.likelyToKeepUp && ahead >= 2) {
+				holding = false
+				return .resume
+			}
 			if s.pinned, s.canDropPin, now - holdingSince > tuning.pinnedDegradeAfter {
 				holding = false
 				return .dropPin
 			}
-			let refilled = (s.bufferedAhead ?? 0) >= tuning.rebufferCushion || s.likelyToKeepUp
-			if refilled || now - holdingSince > tuning.stallResumeCeiling {
+			if now - holdingSince > tuning.stallResumeCeiling {
 				holding = false
 				return .resume
 			}
@@ -192,7 +197,7 @@ final class PlaybackGovernor {
 		// not think it can keep up, and the measured buffer is known to be
 		// thin. A nil bufferedAhead means loadedTimeRanges is empty — a
 		// transient state during playlist updates that is not a starve.
-		if s.started, s.rate > 0, s.bufferEmpty, !s.likelyToKeepUp, let ahead = s.bufferedAhead, ahead < 0.5 {
+		if s.started, s.bufferEmpty, !s.likelyToKeepUp, let ahead = s.bufferedAhead, ahead < 0.5 {
 			holding = true
 			holdingSince = now
 			if catchingUp {
@@ -206,6 +211,7 @@ final class PlaybackGovernor {
 		// the viewer did not ask for that. The initial play() request was lost
 		// — AVPlayer does this occasionally — and the fix is to ask again.
 		if s.started, s.rate == 0 {
+			_ = endCatchUpIfNeeded(now: now)
 			return .resume
 		}
 
@@ -216,27 +222,18 @@ final class PlaybackGovernor {
 
 	private func steerCatchUp(_ s: PlaybackSample, now: Double) -> PlaybackAction {
 		guard s.started, s.rate > 0,
-			let ahead = s.bufferedAhead
+			let ahead = s.bufferedAhead, let latency = s.behindLive
 		else {
-			return endCatchUpIfNeeded(now: now, force: false)
+			return endCatchUpIfNeeded(now: now)
 		}
 
-		// The true latency is the distance to the actual broadcast and
-		// includes the CDN delay. The edge distance is the distance to the
-		// end of the seekable range, which the framework keeps at the
-		// target offset. When the true latency is available it is the more
-		// meaningful number to steer on.
-		let latency = s.trueLatency ?? s.behindLive
-		guard let latency = latency else {
-			return endCatchUpIfNeeded(now: now, force: false)
-		}
-
+		let target = effectiveTarget(window: s.liveWindow)
 		if catchingUp {
-			let recovered = latency <= tuning.targetOffset + tuning.catchUpRelease
+			let recovered = latency <= target + tuning.catchUpRelease
 			let cushionGone = ahead < tuning.catchUpAbortBuffer
 			let tooLong = now - catchUpSince > tuning.catchUpMaxDuration
 			if recovered || cushionGone || tooLong {
-				return endCatchUpIfNeeded(now: now, force: true)
+				return endCatchUpIfNeeded(now: now)
 			}
 			// Already at rate. Re-asserting it every second would fight the
 			// framework's own recovery for no gain.
@@ -244,7 +241,7 @@ final class PlaybackGovernor {
 		}
 
 		if now < catchUpBlockedUntil { return .none }
-		if latency > tuning.targetOffset + tuning.catchUpTrigger,
+		if latency > target + tuning.catchUpTrigger,
 			ahead >= tuning.catchUpMinimumBuffer
 		{
 			catchingUp = true
@@ -254,9 +251,8 @@ final class PlaybackGovernor {
 		return .none
 	}
 
-	private func endCatchUpIfNeeded(now: Double, force: Bool) -> PlaybackAction {
+	private func endCatchUpIfNeeded(now: Double) -> PlaybackAction {
 		guard catchingUp else { return .none }
-		if !force { return .none }
 		catchingUp = false
 		catchUpBlockedUntil = now + tuning.catchUpCooldown
 		return .endCatchUp

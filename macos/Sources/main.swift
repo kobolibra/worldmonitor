@@ -81,7 +81,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	private var stageRect: CGRect = .zero
 	private var muted = false
 	private var everPlayed = false
-	private var startedAt = Date()
+	private var lastProgressAt = 0.0
+	private var lastTickAt = 0.0
+	private var lastPosition = Double.nan
+	private var healthySince: Double?
+	private var sourceGeneration = UUID()
+	private var webSession: Int?
 	private var failures = 0
 	private var sentTracks = false
 
@@ -148,15 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	/// itself, a viewer's pause does not, and rate == 0 cannot tell them apart.
 	private var userPaused = false
 
-	/// How far behind the live edge to sit. Matches liveSyncDuration in the web
-	/// player's hls.js configuration and TARGET_OFFSET_MS on Android, so all
-	/// three paths feel alike. Kept in one place, in the tuning.
 	private var targetOffset: Double { governor.tuning.targetOffset }
-	/// The offset currently configured on the player item. May differ from
-	/// targetOffset when the true-latency catch-up is active or when the
-	/// offset was reset to avoid a seek. Changed gradually, never by jumps,
-	/// so the framework adjusts the playhead without seeking.
-	private var currentConfiguredOffset = 18.0
 	/// A feed that has produced nothing at all by now is not going to.
 	private let startupDeadline = 20.0
 	/// A wall clock difference larger than this is not a latency, it is a clock
@@ -264,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		let a = (o["a"] as? String) ?? ""
 		switch a {
 		case "play":
+			webSession = o["session"] as? Int
 			startNative(
 				url: (o["url"] as? String) ?? "",
 				startMuted: (o["muted"] as? Bool) ?? false)
@@ -302,8 +300,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	// MARK: - Messages to the page
 
 	private func send(_ payload: [String: Any]) {
+		var message = payload
+		if let webSession = webSession { message["session"] = webSession }
 		guard let web = web,
-			let data = try? JSONSerialization.data(withJSONObject: payload),
+			let data = try? JSONSerialization.data(withJSONObject: message),
 			let text = String(data: data, encoding: .utf8)
 		else { return }
 		let js = "if(window.__bbgNativeEvent)window.__bbgNativeEvent(\(jsQuote(text)));"
@@ -318,13 +318,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		// The viewer has taken the picture back. Declining here is all it takes:
 		// the page treats a fallback as final and keeps playing on its own.
 		if useWebDecoder {
-			send(["t": "fallback"])
+			send(["t": "fallback", "permanent": true])
 			return
 		}
 		guard let u = URL(string: url) else {
 			send(["t": "fallback"])
 			return
 		}
+		sourceGeneration = UUID()
 		masterURL = u
 		variantURLs = [:]
 		variantBitrates = [:]
@@ -343,10 +344,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
 		muted = startMuted
 		everPlayed = false
-		startedAt = Date()
+		lastProgressAt = ProcessInfo.processInfo.systemUptime
+		lastTickAt = lastProgressAt
+		lastPosition = .nan
+		healthySince = nil
 		userPaused = false
 		governor.reset()
-		currentConfiguredOffset = targetOffset
 
 		let asset = AVURLAsset(url: u)
 		let playerItem = AVPlayerItem(asset: asset)
@@ -477,19 +480,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		p.pause()
 	}
 
-	/// The page's LIVE button: go to the edge now.
-	///
-	/// automaticallyPreservesTimeOffsetFromLive will walk the playhead back to
-	/// the configured offset shortly after — the same behaviour ExoPlayer gives
-	/// with seekToDefaultPosition, which does not cancel a target offset there
-	/// either. The viewer gets the newest frame available immediately and the
-	/// buffer re-forms behind it.
+	/// Ask AVPlayer for its configured live position, with buffer runway.
 	private func jumpToLive() {
-		guard let it = item, let end = it.seekableTimeRanges.last?.timeRangeValue.end else { return }
-		governor.releaseHold()
+		guard let it = item, let p = player, !it.seekableTimeRanges.isEmpty else { return }
+		governor.reset()
 		userPaused = false
-		player?.seek(to: end, toleranceBefore: .zero, toleranceAfter: .positiveInfinity)
-		player?.play()
+		lastProgressAt = ProcessInfo.processInfo.systemUptime
+		p.seek(to: .positiveInfinity, toleranceBefore: .zero, toleranceAfter: .zero)
+		p.play()
 	}
 
 	// MARK: - Quality
@@ -580,6 +578,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	// rung. Parsing it needs no availability check and gives us both.
 
 	private func fetchVariants(_ url: URL) {
+		let generation = sourceGeneration
 		var request = URLRequest(url: url)
 		request.timeoutInterval = 10
 		let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
@@ -628,7 +627,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			if list.isEmpty { return }
 
 			DispatchQueue.main.async {
-				guard let self = self, self.player != nil, !self.sentTracks else { return }
+				guard let self = self, self.sourceGeneration == generation,
+					self.player != nil, !self.sentTracks else { return }
 				self.sentTracks = true
 				self.variantURLs = map
 				self.variantBitrates = rates
@@ -823,93 +823,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			reportError(it.error?.localizedDescription ?? "")
 			return
 		}
-		if !everPlayed, Date().timeIntervalSince(startedAt) > startupDeadline {
+		let clock = ProcessInfo.processInfo.systemUptime
+		let position = it.currentTime()
+		let seconds = CMTimeGetSeconds(position)
+		if userPaused || clock - lastTickAt > 3 {
+			lastProgressAt = clock
+			healthySince = nil
+		} else if seconds.isFinite && lastPosition.isFinite && seconds - lastPosition > 0.05 {
+			lastProgressAt = clock
+			if healthySince == nil { healthySince = clock }
+			if let since = healthySince, clock - since >= 15 { failures = 0 }
+			if !it.automaticallyPreservesTimeOffsetFromLive && !governor.holding {
+				it.automaticallyPreservesTimeOffsetFromLive = true
+			}
+		} else {
+			healthySince = nil
+		}
+		lastPosition = seconds
+		lastTickAt = clock
+
+		let size = it.presentationSize
+		if !everPlayed, playerLayer?.isReadyForDisplay == true {
+			everPlayed = true
+			send(["t": "playing"])
+		}
+		if !userPaused && clock - lastProgressAt > (everPlayed ? 24 : startupDeadline) {
 			reportError("\u{8d85}\u{65f6}")
 			return
 		}
 
-		let size = it.presentationSize
-		if !everPlayed, size.width > 0, it.status == .readyToPlay {
-			everPlayed = true
-			failures = 0
-			send(["t": "playing"])
+		let loaded = it.loadedTimeRanges.map { $0.timeRangeValue }
+		let ahead = loaded.first(where: { CMTimeRangeContainsTime($0, time: position) })
+			.map { max(0, CMTimeGetSeconds(CMTimeRangeGetEnd($0) - position)) }
+			?? (loaded.isEmpty ? nil : 0)
+		let seekable = it.seekableTimeRanges.last?.timeRangeValue
+		let behind = seekable.flatMap { range -> Double? in
+			let value = CMTimeGetSeconds(CMTimeRangeGetEnd(range) - position)
+			return value.isFinite ? max(0, value) : nil
 		}
-
-		// Both figures are wanted twice over - the rail shows them, the governor
-		// decides on them - so they are measured once, here.
-		var ahead: Double?
-		var behind: Double?
-		let now = it.currentTime()
-		if let loaded = it.loadedTimeRanges.last?.timeRangeValue {
-			let v = CMTimeGetSeconds(CMTimeSubtract(CMTimeRangeGetEnd(loaded), now))
-			if v.isFinite { ahead = max(0, v) }
-		}
-		if let seekable = it.seekableTimeRanges.last?.timeRangeValue {
-			let v = CMTimeGetSeconds(CMTimeSubtract(CMTimeRangeGetEnd(seekable), now))
-			if v.isFinite { behind = max(0, v) }
-		}
-
-		// True latency, measured once here so it is the same frame the
-		// governor decides on and the rail displays.
+		let window = seekable.map { CMTimeGetSeconds($0.duration) }
 		let wall = trueLatency(it)
 
-		// ---- True-latency catch-up ----
-		// The governor can only steer on the edge distance, which the
-		// framework keeps at currentConfiguredOffset. When the CDN is
-		// behind the actual broadcast, the true latency is larger than
-		// the edge distance and the governor never sees a reason to act.
-		//
-		// This block walks currentConfiguredOffset down toward the live
-		// edge when the true latency is excessive, and walks it back up
-		// toward targetOffset when the latency is back to normal. Every
-		// step is at most 0.5 s so the framework adjusts the playhead
-		// gradually without seeking.
-		//
-		// It is worth knowing what this cannot do. A request larger than
-		// the playlist's sliding window resolves to the oldest segment
-		// available, so on a feed with a short window several different
-		// requests all land on the same frame and walking between them
-		// changes nothing a viewer can see. See the note on targetOffset.
-		if let wall = wall, let ahead = ahead,
-		   wall > currentConfiguredOffset + governor.tuning.catchUpTrigger,
-		   ahead >= governor.tuning.catchUpMinimumBuffer,
-		   currentConfiguredOffset > 6.0
-		{
-			currentConfiguredOffset = max(6.0, currentConfiguredOffset - 0.5)
-			it.configuredTimeOffsetFromLive = CMTime(seconds: currentConfiguredOffset, preferredTimescale: 600)
-		} else if currentConfiguredOffset > targetOffset + 0.1 {
-			// Walk back toward targetOffset when the offset has drifted
-			// above it. This happens after recovering from a buffer hold:
-			// the effective offset grew while the player was paused, and
-			// the resume case set currentConfiguredOffset to that larger
-			// value to avoid a seek. Without this branch the offset stays
-			// at the larger value forever — the "below target" branch
-			// below only fires when currentConfiguredOffset is under the
-			// target, and the true-latency branch above only fires when
-			// the wall clock is far past the already-large offset.
-			//
-			// Walk it back at 0.5 s per tick, same as the other legs, so
-			// the framework adjusts the playhead without seeking. Only
-			// 2.0 s of buffer is needed here — the step is so small that
-			// AVFoundation barely adjusts the rate, and the hold mechanism
-			// catches any resulting starve.
-			if let ahead = ahead, ahead >= 2.0 {
-				currentConfiguredOffset = max(targetOffset, currentConfiguredOffset - 0.5)
-				it.configuredTimeOffsetFromLive = CMTime(seconds: currentConfiguredOffset, preferredTimescale: 600)
-			}
-		} else if currentConfiguredOffset < targetOffset - 0.1 {
-			// Walk back toward targetOffset. Only when there is no reason
-			// to stay close to the edge — either the true latency is fine
-			// or the feed does not publish the tag.
-			if wall == nil || wall! <= currentConfiguredOffset + governor.tuning.catchUpRelease {
-				currentConfiguredOffset = min(targetOffset, currentConfiguredOffset + 0.5)
-				it.configuredTimeOffsetFromLive = CMTime(seconds: currentConfiguredOffset, preferredTimescale: 600)
-			}
-		}
-
-		// A dropped pin reopens the player, which means the item this tick was
-		// reading is gone and the stats about to be sent describe nothing.
-		if govern(p, it, ahead: ahead, behind: behind, wall: wall) { return }
+		if govern(p, it, ahead: ahead, behind: behind, window: window, now: clock) { return }
 
 		var payload: [String: Any] = ["t": "stats"]
 		if let ahead = ahead { payload["buf"] = ahead }
@@ -925,6 +880,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			payload["true"] = false
 		}
 		if let behind = behind { payload["edge"] = behind }
+		payload["target"] = governor.effectiveTarget(window: window)
+		payload["rate"] = Double(p.rate)
 		// A bitrate, or nothing at all. Never a throughput in its place - see
 		// videoBitrate. The throughput travels under its own key so that the two
 		// can never again be read as the same measurement.
@@ -946,7 +903,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	///
 	/// Returns true when the player was replaced, in which case the caller must
 	/// stop: everything it has read describes an item that is no longer current.
-	private func govern(_ p: AVPlayer, _ it: AVPlayerItem, ahead: Double?, behind: Double?, wall: Double?) -> Bool {
+	private func govern(_ p: AVPlayer, _ it: AVPlayerItem, ahead: Double?, behind: Double?, window: Double?, now: Double) -> Bool {
 		let sample = PlaybackSample(
 			bufferedAhead: ahead,
 			behindLive: behind,
@@ -957,9 +914,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			viewerPaused: userPaused,
 			pinned: pinnedHeight != 0,
 			canDropPin: masterURL != nil,
-			trueLatency: wall)
+			liveWindow: window)
 
-		switch governor.decide(sample, now: Date().timeIntervalSinceReferenceDate) {
+		switch governor.decide(sample, now: now) {
 		case .none:
 			return false
 
@@ -967,6 +924,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			// The picture is frozen either way during a starve. Pausing on
 			// purpose is what stops the player resuming on the first sample to
 			// arrive and starving again a second later.
+			it.automaticallyPreservesTimeOffsetFromLive = false
 			p.pause()
 			send([
 				"t": "loading",
@@ -975,25 +933,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			return false
 
 		case .resume:
-			// Prevent the framework from seeking to restore the configured
-			// offset. While the player was held the seekable range end kept
-			// moving forward. Reset the configured offset to the current
-			// effective offset so the framework sees no drift to correct
-			// and does not seek — which would cause the buffer measurement
-			// to jump.
-			if let seekable = it.seekableTimeRanges.last?.timeRangeValue {
-				let co = CMTimeGetSeconds(CMTimeSubtract(CMTimeRangeGetEnd(seekable), it.currentTime()))
-				if co.isFinite, co > 0 {
-					currentConfiguredOffset = co
-					it.configuredTimeOffsetFromLive = CMTime(seconds: co, preferredTimescale: 600)
-				}
-			}
 			p.play()
 			send(["t": "playing"])
-			// The target offset is deliberately not restored here. The
-			// true-latency catch-up in tick() will walk it back gradually.
-			// A delayed restore would cause a seek and the "repeating
-			// seconds" symptom.
 			return false
 
 		case .catchUp(let rate):
@@ -1016,6 +957,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	/// row on the same feed means the native decoder cannot play it, so hand the
 	/// picture back to hls.js instead of retrying forever.
 	private func reportError(_ detail: String) {
+		NSLog("Bloomberg Live playback: %@", detail)
 		stopStats()
 
 		// Unless a rung is pinned, in which case the pin is the first suspect and
@@ -1037,7 +979,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			send(["t": "fallback"])
 			return
 		}
-		send(["t": "error", "msg": detail])
+		if let master = masterURL {
+			open(master, startMuted: muted)
+		} else {
+			releasePlayer()
+			send(["t": "fallback"])
+		}
 	}
 
 	// MARK: - Geometry
@@ -1200,7 +1147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			// pick it up is all that is needed - no reload, no reconnect beyond
 			// the one hls.js makes for itself.
 			releasePlayer()
-			send(["t": "fallback"])
+			send(["t": "fallback", "permanent": true])
 			return
 		}
 
