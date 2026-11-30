@@ -30,8 +30,14 @@ enum NativeLivePlayback {
 		return started && !seeking ? status == .paused : previous
 	}
 
+	private static func liveRange(_ item: AVPlayerItem) -> CMTimeRange? {
+		item.seekableTimeRanges.map { $0.timeRangeValue }.last {
+			$0.start.isNumeric && $0.end.isNumeric && $0.duration.seconds > 0
+		}
+	}
+
 	static func canSeekToLive(_ item: AVPlayerItem) -> Bool {
-		item.seekableTimeRanges.contains { $0.timeRangeValue.duration.seconds > 0 }
+		liveRange(item) != nil
 	}
 
 	struct Timeline {
@@ -49,7 +55,7 @@ enum NativeLivePlayback {
 			let loaded = item.loadedTimeRanges.map { $0.timeRangeValue }
 			buffer = loaded.first { CMTimeRangeContainsTime($0, time: playhead) }
 				.map { max(0, ($0.end - playhead).seconds) } ?? (loaded.isEmpty ? nil : 0)
-			let range = item.seekableTimeRanges.last?.timeRangeValue
+			let range = NativeLivePlayback.liveRange(item)
 			window = range.map { $0.duration.seconds }
 			let distance = range.map { ($0.end - playhead).seconds }
 			edge = distance.flatMap { $0.isFinite ? max(0, $0) : nil }

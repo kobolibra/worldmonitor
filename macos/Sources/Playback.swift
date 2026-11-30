@@ -55,6 +55,9 @@ final class PlaybackGovernor {
 		catchUpBlockedUntil = -Double.greatestFiniteMagnitude
 	}
 
+	/// Record a seek only after the player accepted a valid live range.
+	func recordRejoin() { rejoinedDuringWait = true }
+
 	func effectiveTarget(window: Double?) -> Double {
 		guard let window = window, window.isFinite, window > 0 else { return tuning.targetOffset }
 		return min(tuning.targetOffset, window)
@@ -72,7 +75,6 @@ final class PlaybackGovernor {
 			self.waitingSince = waitingSince
 			let elapsed = now - waitingSince
 			if s.expired, !rejoinedDuringWait, elapsed >= tuning.expiredRejoinAfter {
-				rejoinedDuringWait = true
 				_ = endCatchUp(now: now)
 				return .rejoinLive
 			}

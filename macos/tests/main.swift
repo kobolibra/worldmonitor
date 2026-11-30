@@ -55,6 +55,8 @@ do {
 	let expired = sample(buffer: 0, edge: 32, playing: false, waiting: true, expired: true)
 	require(g.decide(expired, now: 300) == .none, "a transient expired sample does not seek")
 	require(g.decide(expired, now: 301) == .rejoinLive, "a confirmed expired position rejoins once")
+	require(g.decide(expired, now: 302) == .rejoinLive, "a vanished seekable range does not consume the rejoin")
+	g.recordRejoin()
 	require(g.decide(expired, now: 308) == .none, "the same stall never loops on seeks")
 	require(g.decide(sample(edge: 18), now: 310) == .none, "progress clears the stall episode")
 	require(g.decide(expired, now: 340) == .none, "a later dropout gets its own grace period")

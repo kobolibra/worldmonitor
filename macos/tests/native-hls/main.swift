@@ -81,7 +81,8 @@ func pump() {
 	case .catchUp(let rate):
 		player.rate = Float(rate)
 	case .rejoinLive:
-		guard NativeLivePlayback.canSeekToLive(item) else { fail("expired position has no seekable window") }
+		guard NativeLivePlayback.canSeekToLive(item) else { break }
+		governor.recordRejoin()
 		rejoins += 1
 		seekInProgress = true
 		player.seek(to: .positiveInfinity) { _ in
@@ -125,8 +126,8 @@ waitUntil("direct AVPlayer resume", timeout: 8) { !paused && frames >= originalF
 if short {
 	let waitsBeforeOutage = waits
 	totalWaiting = 0
-	let edge = NativeLivePlayback.Timeline(item: item).edge ?? 9
-	let outage = min(22.0, max(13.0, edge + 5.0))
+	let available = NativeLivePlayback.Timeline(item: item).buffer ?? 9
+	let outage = min(22.0, max(13.0, available + 5.0))
 	var control = URLComponents(url: url.deletingLastPathComponent().appendingPathComponent("outage"),
 								resolvingAgainstBaseURL: false)!
 	control.queryItems = [URLQueryItem(name: "seconds", value: String(outage))]
@@ -151,6 +152,7 @@ if short {
 	}
 	let recoveryTime = monotonicSeconds() - outageStart - outage
 	guard rejoins <= 1 else { fail("repeated seeks during a single outage") }
+	guard totalWaiting < 24 else { fail("recovery exceeded the app's no-progress watchdog") }
 	print(String(format: "NATIVE short outage=%.2fs rebuffer=%.2fs return-to-frames=%.2fs rejoin-count=%d",
 				 outage, totalWaiting, max(0, recoveryTime), rejoins))
 }

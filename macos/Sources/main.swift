@@ -397,7 +397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		if userPaused {
 			p.pause()
 		} else if !seekingToLive && NativeLivePlayback.Timeline(item: it).expired {
-			seekToLive(p, item: it)
+			if !seekToLive(p, item: it) { p.play() }
 		} else {
 			p.play()
 		}
@@ -410,8 +410,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		seekToLive(p, item: it)
 	}
 
-	private func seekToLive(_ player: AVPlayer, item: AVPlayerItem) {
-		guard NativeLivePlayback.canSeekToLive(item), !seekingToLive else { return }
+	@discardableResult
+	private func seekToLive(_ player: AVPlayer, item: AVPlayerItem) -> Bool {
+		guard NativeLivePlayback.canSeekToLive(item), !seekingToLive else { return false }
 		seekingToLive = true
 		lastProgressAt = ProcessInfo.processInfo.systemUptime
 		player.seek(to: .positiveInfinity) { [weak self, weak player] _ in
@@ -421,6 +422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			}
 		}
 		player.play()
+		return true
 	}
 
 	// MARK: - Quality
@@ -822,7 +824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		case .endCatchUp:
 			if p.rate > 1 { p.rate = 1 }
 		case .rejoinLive:
-			seekToLive(p, item: it)
+			if seekToLive(p, item: it) { governor.recordRejoin() }
 		case .dropPin:
 			degradeFromPin()
 			return
