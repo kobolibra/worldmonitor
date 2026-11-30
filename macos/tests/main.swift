@@ -12,11 +12,11 @@ func check(_ label: String, _ passed: Bool) {
 func sample(ahead: Double? = 10, behind: Double? = 18, empty: Bool = false,
 	keepUp: Bool = true, rate: Double = 1, started: Bool = true,
 	viewerPaused: Bool = false, pinned: Bool = false, canDropPin: Bool = true,
-	trueLatency: Double? = nil) -> PlaybackSample {
+	liveWindow: Double? = nil) -> PlaybackSample {
 	PlaybackSample(bufferedAhead: ahead, behindLive: behind, bufferEmpty: empty,
 		likelyToKeepUp: keepUp, rate: rate, started: started,
 		viewerPaused: viewerPaused, pinned: pinned, canDropPin: canDropPin,
-		trueLatency: trueLatency)
+		liveWindow: liveWindow)
 }
 
 let tuning = PlaybackTuning()
@@ -71,11 +71,11 @@ do {
 // constant that happens to sit beside it.
 do {
 	let g=PlaybackGovernor()
-	check("30s behind starts the catch-up",g.decide(sample(behind:30),now:500),.catchUp(rate:1.1))
+	check("30s behind starts the catch-up",g.decide(sample(behind:30),now:500),.catchUp(rate:tuning.catchUpRate))
 	check("the rate is not re-asserted",g.decide(sample(behind:25),now:501),.none)
 	check("back on target ends it",g.decide(sample(behind:13),now:505),.endCatchUp)
 	check("a cooldown follows",g.decide(sample(behind:30),now:506),.none)
-	check("then it may help again",g.decide(sample(behind:30),now:570),.catchUp(rate:1.1))
+	check("then it may help again",g.decide(sample(behind:30),now:570),.catchUp(rate:tuning.catchUpRate))
 }
 
 do { let g=PlaybackGovernor(); check("a thin buffer never speeds up",g.decide(sample(ahead:4,behind:40),now:600),.none); check("nothing was started",!g.catchingUp) }
@@ -90,7 +90,7 @@ do {
 	check("the catch-up is off",!g.catchingUp)
 	check("the buffer returns",g.decide(sample(ahead:8,behind:30),now:902),.resume)
 	check("but not straight back to 1.1x",g.decide(sample(behind:30),now:903),.none)
-	check("only after the cooldown",g.decide(sample(behind:30),now:965),.catchUp(rate:1.1))
+	check("only after the cooldown",g.decide(sample(behind:30),now:965),.catchUp(rate:tuning.catchUpRate))
 }
 
 // ---- drop-pin ----
@@ -113,14 +113,14 @@ do {
 
 // ---- reset ----
 
-do { let g=PlaybackGovernor(); _=g.decide(sample(behind:30),now:1400); _=g.decide(sample(behind:13),now:1401); g.reset(); check("reset clears the cooldown",g.decide(sample(behind:30),now:1402),.catchUp(rate:1.1)) }
+do { let g=PlaybackGovernor(); _=g.decide(sample(behind:30),now:1400); _=g.decide(sample(behind:13),now:1401); g.reset(); check("reset clears the cooldown",g.decide(sample(behind:30),now:1402),.catchUp(rate:tuning.catchUpRate)) }
 
 // ---- shallow target ----
 
 do {
 	var shallow=PlaybackTuning(); shallow.targetOffset=6; let g=PlaybackGovernor(tuning:shallow)
-	check("12s behind a 6s target is not yet a problem",g.decide(sample(behind:11),now:1500),.none)
-	check("20s behind it is",g.decide(sample(behind:20),now:1501),.catchUp(rate:1.1))
+	check("8.5s behind a 6s target is inside the tolerance",g.decide(sample(behind:8.5),now:1500),.none)
+	check("20s behind it is",g.decide(sample(behind:20),now:1501),.catchUp(rate:tuning.catchUpRate))
 	check("and 7s ends it",g.decide(sample(behind:7),now:1502),.endCatchUp)
 }
 
@@ -152,26 +152,22 @@ do {
 	check("the player is not held",!g.holding)
 }
 
-// ---- true-latency catch-up ----
+// ---- live-window drift and recovery ----
 
 do {
-	let g=PlaybackGovernor()
-	// Edge distance is on target but true latency is 30s — the CDN is
-	// well behind the broadcast. The true latency, not the edge
-	// distance, should trigger the catch-up.
-	check("true latency triggers catch-up",g.decide(sample(behind:18,trueLatency:30),now:1900),.catchUp(rate:1.1))
+	let g = PlaybackGovernor()
+	check("a short live window defines the attainable target", g.effectiveTarget(window: 11.8) == 11.8)
+	check("the normal target applies to a deep window", g.effectiveTarget(window: 60) == tuning.targetOffset)
+	check("stable near the oldest point of a short window", g.decide(sample(behind: 11.8, liveWindow: 11.8), now: 1900), .none)
+	check("drift beyond a short window triggers catch-up", g.decide(sample(behind: 17, liveWindow: 11.8), now: 1901), .catchUp(rate: tuning.catchUpRate))
+	check("losing the edge measurement restores normal rate", g.decide(sample(behind: nil), now: 1902), .endCatchUp)
 }
 
 do {
-	let g=PlaybackGovernor()
-	_=g.decide(sample(behind:18,trueLatency:30),now:2000)
-	check("true latency recovery ends catch-up",g.decide(sample(behind:18,trueLatency:13),now:2005),.endCatchUp)
-}
-
-// Edge distance still works when there is no true-latency signal.
-do {
-	let g=PlaybackGovernor()
-	check("edge distance catch-up still works",g.decide(sample(behind:30),now:2100),.catchUp(rate:1.1))
+	let g = PlaybackGovernor()
+	check("a starved player at rate zero holds", g.decide(sample(ahead: 0, empty: true, keepUp: false, rate: 0), now: 2000), .holdForBuffer)
+	check("optimistic keep-up alone is not runway", g.decide(sample(ahead: 0.1), now: 2001), .none)
+	check("a healthy buffer preserves the pick even late in recovery", g.decide(sample(ahead: 6, pinned: true), now: 2010), .resume)
 }
 
 print("")

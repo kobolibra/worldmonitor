@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -125,7 +125,7 @@ jobs:
           {
             echo "### macOS build report: ${{ job.status }}"
             echo
-            echo "Runner: macos-14. Swift: $(swiftc --version | head -n 1)"
+            echo "Runner: macos-15. Swift: $(swiftc --version | head -n 1)"
             echo
             echo "#### Playback governor self-test"
             echo

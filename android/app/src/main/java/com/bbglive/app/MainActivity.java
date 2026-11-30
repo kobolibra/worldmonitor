@@ -13,6 +13,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.TextureView;
 import android.view.View;
@@ -32,6 +34,7 @@ import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.Timeline;
 import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
@@ -89,9 +92,11 @@ public class MainActivity extends Activity {
 	private static final String HOME_HOST = "kobolibra.github.io";
 	private static final int BACKDROP = 0xFF06070A;
 
-	/** Mirrors the hls.js settings in app.js, so both paths behave alike. */
 	private static final long TARGET_OFFSET_MS = 18000L;
-	private static final float MAX_LIVE_SPEED = 1.1f;
+	private static final float MAX_LIVE_SPEED = 1.06f;
+	private static final long START_TIMEOUT_MS = 20000L;
+	private static final long REBUFFER_TIMEOUT_MS = 16000L;
+	private static final long STABLE_PLAYBACK_MS = 15000L;
 
 	private FrameLayout root;
 	private WebView web;
@@ -110,8 +115,15 @@ public class MainActivity extends Activity {
 	private int stageX, stageY, stageW, stageH;
 	private int videoW, videoH;
 	private boolean muted;
-	/** Two failures on one feed and we hand the picture back to hls.js. */
 	private int failures;
+	private int webSession;
+	private boolean rendered;
+	private boolean positionNewStream;
+	private boolean viewerPaused;
+	private boolean foreground;
+	private long backgroundAt;
+	private long waitingSince;
+	private long healthySince;
 
 	@SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
 	@Override
@@ -264,6 +276,7 @@ public class MainActivity extends Activity {
 		}
 		String a = o.optString("a", "");
 		if ("play".equals(a)) {
+			webSession = o.optInt("session", 0);
 			startNative(o.optString("url", ""), o.optBoolean("muted", false));
 		} else if ("stop".equals(a)) {
 			releasePlayer();
@@ -281,11 +294,12 @@ public class MainActivity extends Activity {
 		} else if ("mute".equals(a)) {
 			setMuted(o.optBoolean("on", false));
 		} else if ("toggle".equals(a)) {
-			player.setPlayWhenReady(!player.getPlayWhenReady());
+			viewerPaused = !viewerPaused;
+			player.setPlayWhenReady(foreground && !viewerPaused);
 		} else if ("live".equals(a)) {
-			// The default position of a live window is its live edge.
-			player.seekToDefaultPosition();
-			player.setPlayWhenReady(true);
+			viewerPaused = false;
+			goLive(player);
+			player.setPlayWhenReady(foreground);
 		} else if ("level".equals(a)) {
 			applyLevel(o.optInt("h", -1));
 		} else if ("volume".equals(a)) {
@@ -297,9 +311,10 @@ public class MainActivity extends Activity {
 	/** Back to the page. Quoted as a JSON string, so no escaping can go wrong. */
 	private void send(JSONObject o) {
 		if (web == null || o == null) return;
-		final String js = "if(window.__bbgNativeEvent)window.__bbgNativeEvent("
-				+ JSONObject.quote(o.toString()) + ");";
 		try {
+			if (webSession > 0) o.put("session", webSession);
+			final String js = "if(window.__bbgNativeEvent)window.__bbgNativeEvent("
+					+ JSONObject.quote(o.toString()) + ");";
 			web.evaluateJavascript(js, null);
 		} catch (Exception ignored) {
 		}
@@ -321,6 +336,12 @@ public class MainActivity extends Activity {
 		}
 		releasePlayer();
 		muted = startMuted;
+		failures = 0;
+		rendered = false;
+		positionNewStream = true;
+		viewerPaused = false;
+		waitingSince = 0;
+		healthySince = 0;
 		videoW = 0;
 		videoH = 0;
 
@@ -337,7 +358,7 @@ public class MainActivity extends Activity {
 					.build();
 			player.setVideoTextureView(videoView);
 			player.setVolume(muted ? 0f : 1f);
-			player.addListener(new PlayerEvents());
+			player.addListener(new PlayerEvents(player));
 
 			MediaItem item = new MediaItem.Builder()
 					.setUri(Uri.parse(url))
@@ -348,8 +369,8 @@ public class MainActivity extends Activity {
 					.build();
 			player.setMediaItem(item);
 			player.prepare();
-			player.setPlayWhenReady(true);
-		} catch (Throwable t) {
+			player.setPlayWhenReady(foreground);
+		} catch (RuntimeException | LinkageError error) {
 			// A missing decoder, a device without the library, anything at all:
 			// the page must not be left with nothing.
 			releasePlayer();
@@ -364,13 +385,9 @@ public class MainActivity extends Activity {
 
 	private void releasePlayer() {
 		stopStats();
-		if (player != null) {
-			try {
-				player.release();
-			} catch (Exception ignored) {
-			}
-			player = null;
-		}
+		ExoPlayer previous = player;
+		player = null;
+		if (previous != null) previous.release();
 		if (videoView != null) videoView.setVisibility(View.GONE);
 	}
 
@@ -433,31 +450,52 @@ public class MainActivity extends Activity {
 	}
 
 	private class PlayerEvents implements Player.Listener {
+		private final ExoPlayer owner;
+
+		PlayerEvents(ExoPlayer owner) {
+			this.owner = owner;
+		}
+
 		@Override
 		public void onPlaybackStateChanged(int state) {
-			if (state == Player.STATE_BUFFERING) {
-				try {
-					send(new JSONObject().put("t", "loading")
-							.put("msg", "\u6b63\u5728\u8fde\u63a5 Bloomberg \u76f4\u64ad\u2026"));
-				} catch (Exception ignored) {
-				}
-			} else if (state == Player.STATE_READY) {
-				failures = 0;
+			if (player != owner) return;
+			if (state == Player.STATE_BUFFERING && !rendered) {
+				send("loading");
+			} else if (state == Player.STATE_READY && rendered) {
 				send("playing");
-				sendTracks();
 			} else if (state == Player.STATE_ENDED) {
-				// A live window should not end. If it does, treat it as a drop.
-				reportError("\u4fe1\u53f7\u6e90\u5df2\u7ed3\u675f");
+				recoverPlayback(owner, "Live stream ended");
 			}
 		}
 
 		@Override
-		public void onTracksChanged(Tracks tracks) {
+		public void onTimelineChanged(Timeline timeline, int reason) {
+			if (player != owner || timeline.isEmpty() || !positionNewStream) return;
+			Timeline.Window window = timeline.getWindow(owner.getCurrentMediaItemIndex(), new Timeline.Window());
+			if (!window.isLive() || window.getDurationMs() <= 0) return;
+			positionNewStream = false;
+			long position = window.getDurationMs() - publishedOffset(window.getDurationMs());
+			// Media3's configured target includes publishing lag when PDT is present.
+			// Seed its live-speed controller with a position relative to the CDN window.
+			if (Math.abs(position - owner.getCurrentPosition()) > 1500L) owner.seekTo(position);
+		}
+
+		@Override
+		public void onRenderedFirstFrame() {
+			if (player != owner) return;
+			rendered = true;
+			send("playing");
 			sendTracks();
 		}
 
 		@Override
+		public void onTracksChanged(Tracks tracks) {
+			if (player == owner) sendTracks();
+		}
+
+		@Override
 		public void onVideoSizeChanged(VideoSize size) {
+			if (player != owner) return;
 			videoW = size.width;
 			videoH = size.height;
 			layoutVideo();
@@ -465,26 +503,63 @@ public class MainActivity extends Activity {
 
 		@Override
 		public void onPlayerError(PlaybackException error) {
-			reportError(error != null ? error.getErrorCodeName() : "");
+			if (player == owner) recoverPlayback(owner, error.getErrorCodeName());
 		}
 	}
 
-	/**
-	 * One failure is bad luck on a long path and the page will retry. Two in a
-	 * row on the same feed means the native decoder cannot play it, so hand the
-	 * picture back to hls.js instead of retrying forever.
-	 */
-	private void reportError(String detail) {
-		failures++;
-		if (failures >= 2) {
+	// Keep the selected tracks, decoder surface and position controls attached
+	// across a transient live-window or transport failure.
+	private void recoverPlayback(ExoPlayer owner, String reason) {
+		if (player != owner) return;
+		Log.w("BloombergLive", reason);
+		if (++failures >= 2) {
 			releasePlayer();
 			send("fallback");
 			return;
 		}
-		try {
-			send(new JSONObject().put("t", "error").put("msg", detail == null ? "" : detail));
-		} catch (Exception ignored) {
+		healthySince = waitingSince = 0;
+		rendered = false;
+		positionNewStream = true;
+		send("loading");
+		if (owner.getPlaybackState() != Player.STATE_IDLE) owner.stop();
+		owner.seekToDefaultPosition();
+		owner.prepare();
+		owner.setPlayWhenReady(foreground && !viewerPaused);
+	}
+
+	private void checkPlayback(long now) {
+		ExoPlayer current = player;
+		if (current == null || !foreground || viewerPaused) {
+			waitingSince = healthySince = 0;
+			return;
 		}
+		if (current.isPlaying() && rendered) {
+			waitingSince = 0;
+			if (healthySince == 0) healthySince = now;
+			if (now - healthySince >= STABLE_PLAYBACK_MS) failures = 0;
+			return;
+		}
+		healthySince = 0;
+		if (waitingSince == 0) waitingSince = now;
+		if (now - waitingSince >= (rendered ? REBUFFER_TIMEOUT_MS : START_TIMEOUT_MS)) {
+			recoverPlayback(current, rendered ? "Live playback stalled" : "No first frame");
+		}
+	}
+
+	private static long publishedOffset(long duration) {
+		return Math.min(TARGET_OFFSET_MS, Math.max(0L, duration - 1000L));
+	}
+
+	private void goLive(ExoPlayer current) {
+		Timeline timeline = current.getCurrentTimeline();
+		if (!timeline.isEmpty() && current.isCurrentMediaItemLive()) {
+			long duration = timeline.getWindow(current.getCurrentMediaItemIndex(), new Timeline.Window()).getDurationMs();
+			if (duration > 0) {
+				current.seekTo(duration - publishedOffset(duration));
+				return;
+			}
+		}
+		current.seekToDefaultPosition();
 	}
 
 	// ------------------------------------------------------------------ telemetry
@@ -494,8 +569,9 @@ public class MainActivity extends Activity {
 		statsTick = new Runnable() {
 			@Override
 			public void run() {
+				checkPlayback(SystemClock.elapsedRealtime());
 				pushStats();
-				ui.postDelayed(this, 1000);
+				if (statsTick == this) ui.postDelayed(this, 1000);
 			}
 		};
 		ui.postDelayed(statsTick, 1000);
@@ -517,10 +593,19 @@ public class MainActivity extends Activity {
 			long ahead = player.getTotalBufferedDuration();
 			o.put("buf", Math.max(0L, ahead) / 1000.0);
 
-			// The real distance from the live edge, measured by the player against
-			// the playlist rather than guessed from the buffer.
-			long off = player.getCurrentLiveOffset();
-			if (off != C.TIME_UNSET && off >= 0) o.put("lat", off / 1000.0);
+			Timeline timeline = player.getCurrentTimeline();
+			if (!timeline.isEmpty() && player.isCurrentMediaItemLive()) {
+				Timeline.Window window = timeline.getWindow(player.getCurrentMediaItemIndex(), new Timeline.Window());
+				long duration = window.getDurationMs();
+				long edge = duration == C.TIME_UNSET ? C.TIME_UNSET
+						: Math.max(0L, duration - player.getCurrentPosition());
+				long wall = player.getCurrentLiveOffset();
+				boolean stamped = window.windowStartTimeMs != C.TIME_UNSET && wall >= 0 && wall <= 300000L;
+				if (edge != C.TIME_UNSET) o.put("edge", edge / 1000.0);
+				if (stamped || edge != C.TIME_UNSET) o.put("lat", (stamped ? wall : edge) / 1000.0);
+				o.put("true", stamped);
+				o.put("target", (duration > 0 ? publishedOffset(duration) : TARGET_OFFSET_MS) / 1000.0);
+			}
 
 			Format f = player.getVideoFormat();
 			if (f != null) {
@@ -529,7 +614,7 @@ public class MainActivity extends Activity {
 				if (f.height > 0) o.put("h", f.height);
 			}
 			o.put("muted", muted);
-			o.put("paused", !player.getPlayWhenReady());
+			o.put("paused", viewerPaused);
 			send(o);
 		} catch (Exception ignored) {
 		}
@@ -690,11 +775,25 @@ public class MainActivity extends Activity {
 	}
 
 	@Override
+	protected void onStart() {
+		super.onStart();
+		foreground = true;
+		waitingSince = 0;
+		if (player != null && !viewerPaused) {
+			if (backgroundAt != 0 && SystemClock.elapsedRealtime() - backgroundAt >= 12000L
+					&& player.isCurrentMediaItemLive()) {
+				goLive(player);
+			}
+			player.setPlayWhenReady(true);
+		}
+		backgroundAt = 0;
+	}
+
+	@Override
 	protected void onStop() {
 		super.onStop();
-		// A hardware decoder held open in the background is both a battery drain
-		// and, on devices with a single decoder instance, a reason the next app
-		// to want video gets nothing. The page restarts playback on return.
+		foreground = false;
+		backgroundAt = SystemClock.elapsedRealtime();
 		if (player != null) player.setPlayWhenReady(false);
 	}
 
