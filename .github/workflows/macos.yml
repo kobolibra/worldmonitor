@@ -50,13 +50,7 @@ jobs:
           set -o pipefail
           bash macos/build.sh 2>&1 | tee "$RUNNER_TEMP/build.log"
 
-      # The governor decides when to hold through a starve, when to run at 1.1
-      # to recover the live offset, and when a pinned rung has stopped being
-      # worth its pin. It holds no AppKit or AVFoundation types precisely so
-      # that those decisions can be checked here, against a synthetic trace,
-      # rather than by watching a stream and forming an impression of it.
-      #
-      # Runs even when the build failed, since it needs only one source file.
+      # The governor's decisions and the native decoder are checked separately.
       - name: Self-test the playback governor
         if: always()
         run: |
@@ -64,6 +58,12 @@ jobs:
           swiftc -O macos/Sources/Playback.swift macos/tests/main.swift \
             -o "$RUNNER_TEMP/governor-tests" 2>&1 | tee "$RUNNER_TEMP/tests.log"
           "$RUNNER_TEMP/governor-tests" 2>&1 | tee -a "$RUNNER_TEMP/tests.log"
+
+      - name: Exercise AVPlayer with live HLS and a delivery outage
+        timeout-minutes: 7
+        run: |
+          set -o pipefail
+          bash macos/tests/native-hls/run.sh 2>&1 | tee "$RUNNER_TEMP/native-hls.log"
 
       - name: Zip it
         if: github.event_name != 'pull_request'

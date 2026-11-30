@@ -1,0 +1,59 @@
+import AVFoundation
+
+enum NativeLivePlayback {
+	static func makeItem(url: URL, target: Double) -> AVPlayerItem {
+		let item = AVPlayerItem(url: url)
+		item.configuredTimeOffsetFromLive = CMTime(seconds: target, preferredTimescale: 600)
+		item.automaticallyPreservesTimeOffsetFromLive = true
+		item.audioTimePitchAlgorithm = .spectral
+		return item
+	}
+
+	static func makePlayer(item: AVPlayerItem) -> AVPlayer {
+		let player = AVPlayer(playerItem: item)
+		player.automaticallyWaitsToMinimizeStalling = false
+		return player
+	}
+
+	/// Keep the established fast first frame. After it renders, AVPlayer owns
+	/// buffering and can wait for enough media without a manual pause/play loop.
+	static func firstFrame(player: AVPlayer, item: AVPlayerItem) {
+		player.automaticallyWaitsToMinimizeStalling = true
+		// Keep the recovered buffer. Catch-up is limited by the governor.
+		item.automaticallyPreservesTimeOffsetFromLive = false
+	}
+
+	static func viewerPaused(previous: Bool, started: Bool, seeking: Bool,
+							 status: AVPlayer.TimeControlStatus) -> Bool {
+		return started && !seeking ? status == .paused : previous
+	}
+
+	static func canSeekToLive(_ item: AVPlayerItem) -> Bool {
+		item.seekableTimeRanges.contains { $0.timeRangeValue.duration.seconds > 0 }
+	}
+
+	struct Timeline {
+		let position: Double
+		let buffer: Double?
+		let edge: Double?
+		let window: Double?
+		let expired: Bool
+
+		init(item: AVPlayerItem) {
+			let playhead = item.currentTime()
+			position = playhead.seconds
+			let loaded = item.loadedTimeRanges.map { $0.timeRangeValue }
+			buffer = loaded.first { CMTimeRangeContainsTime($0, time: playhead) }
+				.map { max(0, ($0.end - playhead).seconds) } ?? (loaded.isEmpty ? nil : 0)
+			let range = item.seekableTimeRanges.last?.timeRangeValue
+			window = range.map { $0.duration.seconds }
+			let distance = range.map { ($0.end - playhead).seconds }
+			edge = distance.flatMap { $0.isFinite ? max(0, $0) : nil }
+			if let range = range, position.isFinite, range.start.seconds.isFinite {
+				expired = position + 0.5 < range.start.seconds && (buffer ?? 0) <= 0.5
+			} else {
+				expired = false
+			}
+		}
+	}
+}

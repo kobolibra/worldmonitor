@@ -82,7 +82,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	private var stageRect: CGRect = .zero
 	private var muted = false
 	private var everPlayed = false
+	private var startupBeganAt = 0.0
 	private var lastProgressAt = 0.0
+	private var lastStatsAt = 0.0
+	private var stallObserver: NSObjectProtocol?
+	private var stalled = false
+	private var settlingSince: Double?
+	private var bufferingShown = false
+	private var seekingToLive = false
 	private var lastTickAt = 0.0
 	private var lastPosition = Double.nan
 	private var healthySince: Double?
@@ -351,40 +358,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		everPlayed = false
 		lastProgressAt = ProcessInfo.processInfo.systemUptime
 		lastTickAt = lastProgressAt
+		startupBeganAt = lastProgressAt
+		lastStatsAt = 0
 		lastPosition = .nan
+		stalled = false
+		settlingSince = nil
+		bufferingShown = false
+		seekingToLive = false
 		healthySince = nil
 		userPaused = startPaused
 		governor.reset()
 
-		let asset = AVURLAsset(url: u)
-		let playerItem = AVPlayerItem(asset: asset)
-
-		// Take up position behind the live edge and hold it.
-		//
-		// Holding it is not free - recovering lost time means playing slightly
-		// faster or skipping, and both spend buffer - which is why build 11
-		// switched it off. That was backwards. The alternative to occasionally
-		// spending the cushion is not keeping it, it is never having one: without
-		// this the player drifts up to the live edge and stays there, with
-		// nothing ahead of it to hold and nothing to prefetch into.
-		//
-		// The offset MUST be set before enabling preservation. Reversing the
-		// order causes AVFoundation to lock in a default offset (3× target
-		// duration) and ignore the configured value, which is why the macOS app
-		// was once 10+ seconds behind Android.
-		playerItem.configuredTimeOffsetFromLive =
-			CMTime(seconds: targetOffset, preferredTimescale: 600)
-		playerItem.automaticallyPreservesTimeOffsetFromLive = true
-
-		// Both the framework's own recovery above and the governor's catch-up
-		// below get the time back by playing slightly fast, and the default
-		// algorithm makes a newsreader sound like one at 1.1. Spectral holds the
-		// pitch, and is the algorithm meant for speech.
-		playerItem.audioTimePitchAlgorithm = .spectral
-
-		// preferredForwardBufferDuration is deliberately not set here. See the
-		// buffering note above: it does not mean "be safer", it means "prefer the
-		// rung that fills fastest", and it pinned this feed to 400 kbps.
+		let playerItem = NativeLivePlayback.makeItem(url: u, target: targetOffset)
 
 		// If a height was picked but this playlist is the master - because the
 		// ladder has not been read yet - a ceiling is at least better than
@@ -394,27 +379,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 				CGSize(width: 0, height: CGFloat(requestedHeight))
 		}
 
-		let p = AVPlayer(playerItem: playerItem)
+		let p = NativeLivePlayback.makePlayer(item: playerItem)
 		p.isMuted = muted
 		p.volume = volume
-
-		// Start on the first frame available rather than holding out for a
-		// cushion first.
-		//
-		// Build 11 set this to true, reasoning that a setting which never stops
-		// applying is not a faster-startup setting but a permanent stall setting.
-		// The reasoning is sound and the conclusion was still wrong: false is
-		// what this app was measured smooth on, at several Mbps with a healthy
-		// buffer. Whatever latitude the framework takes with it, on this path it
-		// uses it well. A measurement outranks a theory about a measurement.
-		//
-		// What that measurement did not cover is the other half of this one
-		// property. It governs the first frame and the frame after a starve
-		// alike, and there the fast path is simply wrong: the player resumes on
-		// the first sample to arrive and starves again seconds later. Android has
-		// always distinguished the two - 2s to start, 5s to resume - so the
-		// governor holds the second one and this stays false.
-		p.automaticallyWaitsToMinimizeStalling = false
 
 		let layer = AVPlayerLayer(player: p)
 		// Never crop. The graphics package on this channel lives at the edges of
@@ -441,8 +408,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		// Play immediately. The offset was declared above before the first frame
 		// exists, so the framework positions the playhead correctly from the
 		// start - no deferred play(), no reposition after the fact, no hitch.
+		startStats(for: playerItem)
 		if !userPaused { p.play() }
-		startStats()
 	}
 
 	private func releasePlayer(keepFloatingWindow: Bool = false) {
@@ -464,37 +431,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		player?.isMuted = on
 	}
 
-	/// The page's play/pause control.
-	///
-	/// Told apart from the governor's hold on purpose. During a hold the picture
-	/// is frozen and the rail says so, and a viewer pressing play then means
-	/// "now, please" - so the hold is abandoned and the cost of a thin buffer is
-	/// theirs to have asked for.
+	/// A click during automatic buffering still means pause.
 	private func toggleByViewer() {
-		guard let p = player else { return }
-		if governor.holding {
-			governor.releaseHold()
-			userPaused = false
+		guard let p = player, let it = item else { return }
+		userPaused.toggle()
+		if userPaused {
+			p.pause()
+		} else if NativeLivePlayback.Timeline(item: it).expired {
+			seekToLive(p, item: it)
+		} else {
 			p.play()
-			return
 		}
-		if userPaused || p.rate == 0 {
-			userPaused = false
-			p.play()
-			return
-		}
-		userPaused = true
-		p.pause()
 	}
 
-	/// Ask AVPlayer for its configured live position, with buffer runway.
 	private func jumpToLive() {
-		guard let it = item, let p = player, !it.seekableTimeRanges.isEmpty else { return }
+		guard let it = item, let p = player, NativeLivePlayback.canSeekToLive(it) else { return }
 		governor.reset()
 		userPaused = false
+		seekToLive(p, item: it)
+	}
+
+	private func seekToLive(_ player: AVPlayer, item: AVPlayerItem) {
+		guard NativeLivePlayback.canSeekToLive(item), !seekingToLive else { return }
+		seekingToLive = true
 		lastProgressAt = ProcessInfo.processInfo.systemUptime
-		p.seek(to: .positiveInfinity, toleranceBefore: .zero, toleranceAfter: .zero)
-		p.play()
+		player.seek(to: .positiveInfinity) { [weak self, weak player] _ in
+			DispatchQueue.main.async {
+				guard let self = self, self.player === player else { return }
+				self.seekingToLive = false
+			}
+		}
+		player.play()
 	}
 
 	// MARK: - Quality
@@ -723,28 +690,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		return out
 	}
 
-	// MARK: - Telemetry
-	//
-	// Polled rather than observed. Every figure the rail shows has to be read on
-	// a timer anyway, and the same tick is the cheapest place to notice that the
-	// item has failed or that nothing ever started - two conditions that would
-	// otherwise need their own observers to reach the same conclusion one second
-	// later. It is also where the governor is asked what to do, on the same
-	// figures the rail is about to show, so what a viewer sees and what the app
-	// acted on cannot disagree.
+	// MARK: - Playback sampling and telemetry
 
-	private func startStats() {
+	private func startStats(for item: AVPlayerItem) {
 		stopStats()
-		let t = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-			self?.tick()
+		stallObserver = NotificationCenter.default.addObserver(
+			forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main
+		) { [weak self, weak item] _ in
+			guard let self = self, self.item === item else { return }
+			self.stalled = true
+			self.tick()
 		}
-		RunLoop.main.add(t, forMode: .common)
-		statsTimer = t
+		let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+		timer.tolerance = 0.05
+		RunLoop.main.add(timer, forMode: .common)
+		statsTimer = timer
 	}
 
 	private func stopStats() {
 		statsTimer?.invalidate()
 		statsTimer = nil
+		if let observer = stallObserver { NotificationCenter.default.removeObserver(observer) }
+		stallObserver = nil
 	}
 
 	/// How far behind the actual broadcast the frame on screen is.
@@ -831,20 +798,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			return
 		}
 		let clock = ProcessInfo.processInfo.systemUptime
-		let position = it.currentTime()
-		let seconds = CMTimeGetSeconds(position)
-		if userPaused || clock - lastTickAt > 3 {
+		let timeline = NativeLivePlayback.Timeline(item: it)
+		let seconds = timeline.position
+		let control = p.timeControlStatus
+		let slept = clock - lastTickAt > 3
+
+		// AVPlayerView's transport controls can change intent without a page
+		// message. Once AVPlayer owns buffering, waiting is distinct from pause.
+		let previouslyPaused = userPaused
+		userPaused = NativeLivePlayback.viewerPaused(previous: userPaused, started: everPlayed,
+													seeking: seekingToLive, status: control)
+		if userPaused || slept {
 			lastProgressAt = clock
+			startupBeganAt = clock
 			healthySince = nil
-		} else if seconds.isFinite && lastPosition.isFinite && seconds - lastPosition > 0.05 {
+			stalled = false
+		} else if control == .playing && seconds.isFinite && lastPosition.isFinite && seconds - lastPosition > 0.05 {
 			lastProgressAt = clock
+			stalled = false
 			if healthySince == nil { healthySince = clock }
 			if let since = healthySince, clock - since >= 15 { failures = 0 }
-			if !it.automaticallyPreservesTimeOffsetFromLive && !governor.holding {
-				it.automaticallyPreservesTimeOffsetFromLive = true
-			}
-		} else {
-			healthySince = nil
 		}
 		lastPosition = seconds
 		lastTickAt = clock
@@ -853,27 +826,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		let readyForDisplay = pipView?.isReadyForDisplay ?? playerLayer?.isReadyForDisplay ?? false
 		if !everPlayed, readyForDisplay {
 			everPlayed = true
+			lastProgressAt = clock
+			NativeLivePlayback.firstFrame(player: p, item: it)
+			// Earlier AVPlayer startup modes can lose the initial rate request
+			// before the first frame. A deliberate pause always takes precedence.
+			if !userPaused && control == .paused { p.play() }
 			send(["t": "playing"])
 		}
-		if !userPaused && clock - lastProgressAt > (everPlayed ? 24 : startupDeadline) {
+
+		let elapsed = clock - (everPlayed ? lastProgressAt : startupBeganAt)
+		if !userPaused && elapsed > (everPlayed ? 24 : startupDeadline) {
 			reportError("\u{8d85}\u{65f6}")
 			return
 		}
 
-		let loaded = it.loadedTimeRanges.map { $0.timeRangeValue }
-		let ahead: Double? = loaded.first(where: { CMTimeRangeContainsTime($0, time: position) })
-			.map { max(0, CMTimeGetSeconds(CMTimeRangeGetEnd($0) - position)) }
-			?? (loaded.isEmpty ? nil : 0)
-		let seekable = it.seekableTimeRanges.last?.timeRangeValue
-		let behind = seekable.flatMap { range -> Double? in
-			let value = CMTimeGetSeconds(CMTimeRangeGetEnd(range) - position)
-			return value.isFinite ? max(0, value) : nil
+		let waiting = everPlayed && !userPaused &&
+			(stalled || control == .waitingToPlayAtSpecifiedRate || (control == .playing && elapsed >= 1.25))
+		if waiting { healthySince = nil }
+		if updateBuffering(waiting: waiting || seekingToLive, clock: clock) { lastStatsAt = 0 }
+		let sample = PlaybackSample(
+			bufferedAhead: timeline.buffer,
+			behindLive: timeline.edge,
+			liveWindow: timeline.window,
+			started: everPlayed,
+			viewerPaused: userPaused,
+			playing: control == .playing && !seekingToLive,
+			waiting: waiting && !seekingToLive,
+			expired: timeline.expired,
+			pinned: pinnedHeight != 0,
+			canDropPin: masterURL != nil)
+
+		switch governor.decide(sample, now: clock) {
+		case .none:
+			break
+		case .catchUp(let rate):
+			p.rate = Float(rate)
+		case .endCatchUp:
+			if p.rate > 1 { p.rate = 1 }
+		case .rejoinLive:
+			seekToLive(p, item: it)
+		case .dropPin:
+			degradeFromPin()
+			return
 		}
-		let window = seekable.map { CMTimeGetSeconds($0.duration) }
+
+		guard clock - lastStatsAt >= 0.9 || userPaused != previouslyPaused else { return }
+		lastStatsAt = clock
+		let ahead = timeline.buffer
+		let behind = timeline.edge
+		let window = timeline.window
 		let wall = trueLatency(it)
-
-		if govern(p, it, ahead: ahead, behind: behind, window: window, now: clock) { return }
-
 		var payload: [String: Any] = ["t": "stats"]
 		if let ahead = ahead { payload["buf"] = ahead }
 		// What the rail calls latency is the distance to the broadcast, when the
@@ -909,58 +911,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		send(payload)
 	}
 
-	/// Ask the governor what this tick calls for and do it.
-	///
-	/// Returns true when the player was replaced, in which case the caller must
-	/// stop: everything it has read describes an item that is no longer current.
-	private func govern(_ p: AVPlayer, _ it: AVPlayerItem, ahead: Double?, behind: Double?, window: Double?, now: Double) -> Bool {
-		let sample = PlaybackSample(
-			bufferedAhead: ahead,
-			behindLive: behind,
-			bufferEmpty: it.isPlaybackBufferEmpty,
-			likelyToKeepUp: it.isPlaybackLikelyToKeepUp,
-			rate: Double(p.rate),
-			started: everPlayed,
-			viewerPaused: userPaused,
-			pinned: pinnedHeight != 0,
-			canDropPin: masterURL != nil,
-			liveWindow: window)
-
-		switch governor.decide(sample, now: now) {
-		case .none:
-			return false
-
-		case .holdForBuffer:
-			// The picture is frozen either way during a starve. Pausing on
-			// purpose is what stops the player resuming on the first sample to
-			// arrive and starving again a second later.
-			it.automaticallyPreservesTimeOffsetFromLive = false
-			p.pause()
-			send([
-				"t": "loading",
-				"msg": "\u{6b63}\u{5728}\u{7f13}\u{51b2}\u{2026}",
-			])
-			return false
-
-		case .resume:
-			p.play()
-			send(["t": "playing"])
-			return false
-
-		case .catchUp(let rate):
-			p.rate = Float(rate)
-			return false
-
-		case .endCatchUp:
-			// Only ever lower a rate this path raised. Writing 1.0 onto a paused
-			// player would start it.
-			if p.rate > 1.0 { p.rate = 1.0 }
-			return false
-
-		case .dropPin:
-			degradeFromPin()
+	@discardableResult
+	private func updateBuffering(waiting: Bool, clock: Double) -> Bool {
+		if waiting {
+			let since = settlingSince ?? clock
+			settlingSince = since
+			guard !bufferingShown, clock - since >= 0.75 else { return false }
+			bufferingShown = true
+			send(["t": "loading", "msg": "\u{6b63}\u{5728}\u{7f13}\u{51b2}\u{2026}"])
 			return true
 		}
+
+		settlingSince = nil
+		guard bufferingShown else { return false }
+		bufferingShown = false
+		send(["t": "playing"])
+		return true
 	}
 
 	/// One failure is bad luck on a long path and the page will retry. Two in a
