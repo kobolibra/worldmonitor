@@ -334,12 +334,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		failures = 0
 		// requestedHeight deliberately survives: a quality the viewer chose is a
 		// standing preference, not something to forget because they changed feed.
-		open(u, startMuted: startMuted)
+		open(u, startMuted: startMuted, preservePause: false)
 		fetchVariants(u)
 	}
 
 	/// Point the player at one playlist - the master, or a single rung's own.
-	private func open(_ u: URL, startMuted: Bool) {
+	private func open(_ u: URL, startMuted: Bool, preservePause: Bool = true) {
+		let startPaused = preservePause && userPaused
+		let volume = player?.volume ?? 1
 		releasePlayer()
 
 		muted = startMuted
@@ -348,7 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		lastTickAt = lastProgressAt
 		lastPosition = .nan
 		healthySince = nil
-		userPaused = false
+		userPaused = startPaused
 		governor.reset()
 
 		let asset = AVURLAsset(url: u)
@@ -391,7 +393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
 		let p = AVPlayer(playerItem: playerItem)
 		p.isMuted = muted
-		p.volume = 1
+		p.volume = volume
 
 		// Start on the first frame available rather than holding out for a
 		// cushion first.
@@ -434,7 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		// Play immediately. The offset was declared above before the first frame
 		// exists, so the framework positions the playhead correctly from the
 		// start - no deferred play(), no reposition after the fact, no hitch.
-		p.play()
+		if !userPaused { p.play() }
 		startStats()
 	}
 
@@ -853,7 +855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		}
 
 		let loaded = it.loadedTimeRanges.map { $0.timeRangeValue }
-		let ahead = loaded.first(where: { CMTimeRangeContainsTime($0, time: position) })
+		let ahead: Double? = loaded.first(where: { CMTimeRangeContainsTime($0, time: position) })
 			.map { max(0, CMTimeGetSeconds(CMTimeRangeGetEnd($0) - position)) }
 			?? (loaded.isEmpty ? nil : 0)
 		let seekable = it.seekableTimeRanges.last?.timeRangeValue

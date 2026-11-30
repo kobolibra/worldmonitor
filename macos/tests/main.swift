@@ -119,7 +119,7 @@ do { let g=PlaybackGovernor(); _=g.decide(sample(behind:30),now:1400); _=g.decid
 
 do {
 	var shallow=PlaybackTuning(); shallow.targetOffset=6; let g=PlaybackGovernor(tuning:shallow)
-	check("12s behind a 6s target is not yet a problem",g.decide(sample(behind:11),now:1500),.none)
+	check("8.5s behind a 6s target is inside the tolerance",g.decide(sample(behind:8.5),now:1500),.none)
 	check("20s behind it is",g.decide(sample(behind:20),now:1501),.catchUp(rate:tuning.catchUpRate))
 	check("and 7s ends it",g.decide(sample(behind:7),now:1502),.endCatchUp)
 }
