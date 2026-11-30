@@ -13,7 +13,7 @@ let homeHost = "kobolibra.github.io"
 /// to the page's own hls.js instead of AVFoundation.
 let engineDefaultsKey = "BBGUseWebDecoder"
 
-let backdrop = NSColor(srgbRed: 0x06 / 255.0, green: 0x07 / 255.0, blue: 0x0A / 255.0, alpha: 1)
+let backdrop = NSColor(srgbRed: 0x0B / 255.0, green: 0x0C / 255.0, blue: 0x0E / 255.0, alpha: 1)
 
 /// Escape a string for embedding inside a JavaScript double-quoted literal.
 private func jsQuote(_ s: String) -> String {
@@ -76,7 +76,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	private var playerLayer: AVPlayerLayer?
 	private var player: AVPlayer?
 	private var item: AVPlayerItem?
-	private var pipWindow: NSWindow?
+	private var pipWindow: NSPanel?
+	private var pipView: AVPlayerView?
 	private var statsTimer: Timer?
 	private var stageRect: CGRect = .zero
 	private var muted = false
@@ -264,7 +265,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			webSession = o["session"] as? Int
 			startNative(
 				url: (o["url"] as? String) ?? "",
-				startMuted: (o["muted"] as? Bool) ?? false)
+				startMuted: (o["muted"] as? Bool) ?? false,
+				volume: o["volume"] as? Double)
 		case "stop":
 			releasePlayer()
 		case "rect":
@@ -314,7 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
 	/// A new feed. Everything about the previous one - its ladder, its pinned
 	/// rung - stops applying here.
-	private func startNative(url: String, startMuted: Bool) {
+	private func startNative(url: String, startMuted: Bool, volume: Double?) {
 		// The viewer has taken the picture back. Declining here is all it takes:
 		// the page treats a fallback as final and keeps playing on its own.
 		if useWebDecoder {
@@ -334,15 +336,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		failures = 0
 		// requestedHeight deliberately survives: a quality the viewer chose is a
 		// standing preference, not something to forget because they changed feed.
-		open(u, startMuted: startMuted, preservePause: false)
+		let initialVolume = volume.flatMap { $0.isFinite ? Float(min(1, max(0, $0))) : nil }
+		open(u, startMuted: startMuted, preservePause: false, initialVolume: initialVolume)
 		fetchVariants(u)
 	}
 
 	/// Point the player at one playlist - the master, or a single rung's own.
-	private func open(_ u: URL, startMuted: Bool, preservePause: Bool = true) {
+	private func open(_ u: URL, startMuted: Bool, preservePause: Bool = true, initialVolume: Float? = nil) {
 		let startPaused = preservePause && userPaused
-		let volume = player?.volume ?? 1
-		releasePlayer()
+		let volume = initialVolume ?? player?.volume ?? 1
+		releasePlayer(keepFloatingWindow: true)
 
 		muted = startMuted
 		everPlayed = false
@@ -428,7 +431,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		player = p
 		item = playerItem
 		playerLayer = layer
-		videoView.isHidden = false
+		pipView?.player = p
+		videoView.isHidden = pipWindow != nil
+		if pipWindow != nil { send(["t": "pip", "on": true]) }
 		applyBackingScale()
 		applyRect()
 
@@ -440,9 +445,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		startStats()
 	}
 
-	private func releasePlayer() {
-		pipWindow?.close()
-		pipWindow = nil
+	private func releasePlayer(keepFloatingWindow: Bool = false) {
+		if !keepFloatingWindow { pipWindow?.close() }
+		pipView?.player = nil
 		stopStats()
 		player?.pause()
 		playerLayer?.removeFromSuperlayer()
@@ -845,7 +850,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		lastTickAt = clock
 
 		let size = it.presentationSize
-		if !everPlayed, playerLayer?.isReadyForDisplay == true {
+		let readyForDisplay = pipView?.isReadyForDisplay ?? playerLayer?.isReadyForDisplay ?? false
+		if !everPlayed, readyForDisplay {
 			everPlayed = true
 			send(["t": "playing"])
 		}
@@ -894,6 +900,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			payload["h"] = Int(size.height)
 		}
 		payload["muted"] = p.isMuted
+		payload["volume"] = Double(p.volume)
+		payload["pip"] = pipWindow != nil
 		// The viewer's intent, not the rate. A hold is not a pause: the rail
 		// would otherwise offer a play button for something that is about to
 		// resume on its own.
@@ -1043,9 +1051,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		let style: NSWindow.StyleMask = [
 			.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView,
 		]
+		let initialFrame = NSRect(x: 0, y: 0, width: 1120, height: 726)
 
 		window = NSWindow(
-			contentRect: NSRect(x: 0, y: 0, width: 1280, height: 760),
+			contentRect: initialFrame,
 			styleMask: style,
 			backing: .buffered,
 			defer: false)
@@ -1074,7 +1083,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		// appeared over and to the right of the page. Four constraints remove the
 		// ambiguity for every route into a resize: the green button, the View
 		// menu, a trackpad gesture, the page's own button, or dragging an edge.
-		let host = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 760))
+		let host = NSView(frame: initialFrame)
 		host.autoresizesSubviews = true
 		host.wantsLayer = true
 		host.layer?.backgroundColor = backdrop.cgColor
@@ -1227,6 +1236,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			keyEquivalent: "f")
 		full.keyEquivalentModifierMask = [.command, .control]
 		viewMenu.addItem(full)
+		let pictureInPicture = NSMenuItem(
+			title: "Picture in Picture",
+			action: #selector(togglePiP),
+			keyEquivalent: "p")
+		pictureInPicture.target = self
+		pictureInPicture.keyEquivalentModifierMask = [.command, .option]
+		viewMenu.addItem(pictureInPicture)
 		viewItem.submenu = viewMenu
 
 		let windowItem = NSMenuItem()
@@ -1284,6 +1300,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		releasePlayer()
 	}
 
+	func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+		if window.styleMask.contains(.fullScreen) { tellPage(cinema: true) }
+	}
+
 	// target="_blank" would otherwise be swallowed silently.
 	func webView(
 		_ webView: WKWebView,
@@ -1331,7 +1351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	// in-app videoView (when not hidden). Hiding videoView is enough to
 	// avoid rendering the same frame twice.
 
-	private func togglePiP() {
+	@objc private func togglePiP() {
 		guard let p = player else { return }
 
 		if let w = pipWindow, w.isVisible {
@@ -1339,19 +1359,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			return
 		}
 
-		let pipRect = NSRect(x: 0, y: 0, width: 480, height: 270)
+		let pipRect = NSRect(x: 0, y: 0, width: 432, height: 243)
 		let style: NSWindow.StyleMask = [
-			.titled, .closable, .resizable, .nonactivatingPanel,
+			.titled, .closable, .resizable, .nonactivatingPanel, .fullSizeContentView,
 		]
 		let w = NSPanel(
 			contentRect: pipRect, styleMask: style, backing: .buffered,
 			defer: false)
 		w.title = "Bloomberg Live"
+		w.titleVisibility = .hidden
+		w.titlebarAppearsTransparent = true
 		w.isFloatingPanel = true
 		w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 		w.level = .floating
 		w.isMovableByWindowBackground = true
-		w.minSize = NSSize(width: 320, height: 180)
+		w.contentMinSize = NSSize(width: 288, height: 162)
+		w.contentAspectRatio = pipRect.size
 		w.appearance = NSAppearance(named: .darkAqua)
 		w.backgroundColor = backdrop
 
@@ -1362,19 +1385,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
 		w.contentView = pv
 
-		if let screen = NSScreen.main {
+		let restored = w.setFrameUsingName("BloombergLivePiP")
+		let isOnScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(w.frame) }
+		if (!restored || !isOnScreen), let screen = window.screen ?? NSScreen.main {
 			let sr = screen.visibleFrame
-			w.setFrameOrigin(
-				NSPoint(
-					x: sr.maxX - pipRect.width - 20,
-					y: sr.minY + 20))
+			w.setFrameOrigin(NSPoint(x: sr.maxX - w.frame.width - 18, y: sr.minY + 18))
 		}
+		w.setFrameAutosaveName("BloombergLivePiP")
 
-		videoView.isHidden = true
-		w.makeKeyAndOrderFront(nil)
-
-		send(["t": "pip", "on": true])
 		pipWindow = w
+		pipView = pv
+		videoView.isHidden = true
+		w.orderFrontRegardless()
+		send(["t": "pip", "on": true])
 	}
 
 	/// The user closed the PiP window themselves (red button), not via the
@@ -1383,7 +1406,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		guard let w = notification.object as? NSWindow, w === pipWindow
 		else { return }
 		pipWindow = nil
-		videoView.isHidden = false
+		pipView?.player = nil
+		pipView = nil
+		videoView.isHidden = player == nil
 		applyRect()
 		applyBackingScale()
 		send(["t": "pip", "on": false])
