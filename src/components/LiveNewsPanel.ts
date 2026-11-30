@@ -247,7 +247,7 @@ const DIRECT_HLS_MAP: Readonly<Record<string, string>> = {
   'france24': 'https://amg00106-france24-france24-samsunguk-qvpp8.amagi.tv/playlist/amg00106-france24-france24-samsunguk/playlist.m3u8',
   'alarabiya': 'https://live.alarabiya.net/alarabiapublish/alarabiya.smil/playlist.m3u8',
   'aljazeera': 'https://live-hls-apps-aje-fa.getaj.net/AJE/index.m3u8',
-  'bloomberg': 'https://bloomberg.com/media-manifest/streams/us.m3u8',
+  'bloomberg': 'https://www.bloomberg.com/media-manifest/streams/us.m3u8',
   'cnn': 'https://turnerlive.warnermediacdn.com/hls/live/586495/cnngo/cnn_slate/VIDEO_0_3564000.m3u8',
   'abc-news': 'https://lnc-abc-news.tubi.video/index.m3u8',
   'nbc-news': 'https://dai2.xumo.com/amagi_hls_data_xumo1212A-xumo-nbcnewsnow/CDN/master.m3u8',
@@ -405,6 +405,7 @@ export class LiveNewsPanel extends Panel {
   // Native HLS <video> element for direct stream playback (bypasses iframe/cookie issues)
   private nativeVideoElement: HTMLVideoElement | null = null;
   private hlsInstance: import('hls.js').default | null = null;
+  private hlsRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private hlsFailureCooldown = new Map<string, number>();
   private readonly HLS_COOLDOWN_MS = 5 * 60 * 1000;
   private liveMediaSessionToken = 0;
@@ -775,6 +776,7 @@ export class LiveNewsPanel extends Panel {
 
   private destroyPlayer(): void {
     this.clearBotCheckTimeout();
+    this.clearHlsRecoveryTimer();
     this.stopMuteSyncPolling();
     if (this.player) {
       if (typeof this.player.destroy === 'function') this.player.destroy();
@@ -1303,6 +1305,11 @@ export class LiveNewsPanel extends Panel {
     this.startBotCheckTimeout();
   }
 
+  private clearHlsRecoveryTimer(): void {
+    if (this.hlsRecoveryTimer !== null) clearTimeout(this.hlsRecoveryTimer);
+    this.hlsRecoveryTimer = null;
+  }
+
   private async renderNativeHlsPlayer(): Promise<void> {
     const hlsUrl = this.getDirectHlsUrl(this.activeChannel.id) || this.getProxiedHlsUrl(this.activeChannel.id) || this.activeChannel.hlsUrl;
     if (!hlsUrl || !(hlsUrl.startsWith('https://') || hlsUrl.startsWith('http://127.0.0.1'))) return;
@@ -1323,53 +1330,104 @@ export class LiveNewsPanel extends Panel {
     video.style.cssText = 'width:100%;height:100%;object-fit:contain;background:#000';
 
     const failedChannel = this.activeChannel;
+    const isBloomberg = failedChannel.id === 'bloomberg';
+    this.nativeVideoElement = video;
+    const ownsVideo = () => this.nativeVideoElement === video &&
+      this.ownsLiveMediaSession(failedChannel.id, sessionToken);
 
-    let hlsErrorFired = false;
     const onHlsFatalError = () => {
-      if (hlsErrorFired) return;
-      hlsErrorFired = true;
+      if (!ownsVideo()) return;
+      this.clearHlsRecoveryTimer();
       console.warn('[LiveNews] HLS fatal error for', failedChannel.id, hlsUrl);
-      if (this.hlsInstance) { this.hlsInstance.destroy(); this.hlsInstance = null; }
+      this.nativeVideoElement = null;
+      this.hlsInstance?.destroy();
+      this.hlsInstance = null;
       video.pause();
       video.removeAttribute('src');
-      this.nativeVideoElement = null;
+      video.load();
       this.hlsFailureCooldown.set(failedChannel.id, Date.now());
       failedChannel.hlsUrl = undefined;
 
-      if (this.ownsLiveMediaSession(failedChannel.id, sessionToken)) {
-        this.ensurePlayerContainer();
-        void this.initializePlayer();
-      }
+      this.ensurePlayerContainer();
+      void this.initializePlayer();
     };
 
-    const nativeHls = video.canPlayType('application/vnd.apple.mpegurl');
-    if (nativeHls) {
-      // Safari / WKWebView: native HLS support
-      video.src = hlsUrl;
+    if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.addEventListener('error', onHlsFatalError);
+      video.src = hlsUrl;
     } else {
-      // Chrome / Firefox: lazy-load hls.js only when needed
-      const { default: Hls } = await import('hls.js');
-      if (!this.element?.isConnected || !this.ownsLiveMediaSession(failedChannel.id, sessionToken)) return;
-      if (!Hls.isSupported()) {
-        // No HLS support at all — fall through to YouTube
+      try {
+        const { default: Hls } = await import('hls.js');
+        if (!this.element?.isConnected || !ownsVideo()) return;
+        if (!Hls.isSupported()) {
+          onHlsFatalError();
+          return;
+        }
+        const hls = new Hls(isBloomberg ? {
+          enableWorker: true,
+          lowLatencyMode: false,
+          liveSyncDuration: 18,
+          liveMaxLatencyDuration: 36,
+          liveSyncMode: 'buffered',
+          backBufferLength: 12,
+          maxBufferLength: 30,
+          startFragPrefetch: true,
+        } : { enableWorker: true, lowLatencyMode: true });
+        this.hlsInstance = hls;
+        if (isBloomberg) {
+          let baseTarget = 0;
+          hls.on(Hls.Events.LEVEL_UPDATED, (_, { details }) => {
+            if (!details.live || details.targetduration <= 0 || details.totalduration <= 0) return;
+            const segment = details.fragments.length
+              ? Math.min(details.targetduration, details.totalduration / details.fragments.length)
+              : details.targetduration;
+            const target = Math.min(Math.max(details.targetduration, details.totalduration - 1),
+              Math.max(9, Math.min(18, segment * 2), details.holdBack || 0));
+            if (Math.abs(baseTarget - target) < 0.75) return;
+            baseTarget = target;
+            hls.targetLatency = target;
+            hls.config.liveMaxLatencyDuration = target + Math.max(12, segment * 2);
+          });
+        }
+
+        let recovered = false;
+        const recoverOrFallback = (type: 'media' | 'network' | 'fatal') => {
+          if (!ownsVideo()) return;
+          if (!isBloomberg || recovered || type === 'fatal') {
+            onHlsFatalError();
+            return;
+          }
+          recovered = true;
+          this.hlsRecoveryTimer = setTimeout(onHlsFatalError, 12_000);
+          if (type === 'media') hls.recoverMediaError();
+          else hls.startLoad();
+        };
+        video.addEventListener('playing', () => {
+          if (ownsVideo()) this.clearHlsRecoveryTimer();
+        });
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) recoverOrFallback('media');
+          else if (data.type === Hls.ErrorTypes.NETWORK_ERROR && video.played.length) recoverOrFallback('network');
+          else recoverOrFallback('fatal');
+        });
+        // hls.js observes decode errors but other media element failures may only surface here.
+        video.addEventListener('error', () => {
+          if (video.error?.code === 3 && this.hlsRecoveryTimer !== null) return;
+          recoverOrFallback(video.error?.code === 3 ? 'media' : 'fatal');
+        });
+        hls.attachMedia(video);
+        hls.loadSource(hlsUrl);
+      } catch {
         onHlsFatalError();
         return;
       }
-      const hls = new Hls({ enableWorker: true, lowLatencyMode: true });
-      this.hlsInstance = hls;
-      hls.loadSource(hlsUrl);
-      hls.attachMedia(video);
-      // Monitor both hls.js fatal events and raw media element errors (e.g. decode failures).
-      hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (data.fatal) onHlsFatalError();
-      });
-      video.addEventListener('error', onHlsFatalError);
     }
 
+    if (!ownsVideo()) return;
     video.addEventListener('volumechange', () => {
-      if (!this.nativeVideoElement) return;
-      const muted = this.nativeVideoElement.muted || this.nativeVideoElement.volume === 0;
+      if (!ownsVideo()) return;
+      const muted = video.muted || video.volume === 0;
       if (muted !== this.isMuted) {
         this.isMuted = muted;
         this.updateMuteIcon();
@@ -1377,7 +1435,7 @@ export class LiveNewsPanel extends Panel {
     });
 
     video.addEventListener('pause', () => {
-      if (!this.nativeVideoElement) return;
+      if (!ownsVideo()) return;
       if (this.isPlaying) {
         this.isPlaying = false;
         this.updateLiveIndicator();
@@ -1385,14 +1443,13 @@ export class LiveNewsPanel extends Panel {
     });
 
     video.addEventListener('play', () => {
-      if (!this.nativeVideoElement) return;
+      if (!ownsVideo()) return;
       if (!this.isPlaying) {
         this.isPlaying = true;
         this.updateLiveIndicator();
       }
     });
 
-    this.nativeVideoElement = video;
     this.playerContainer.appendChild(video);
     this.isPlayerReady = true;
     this.currentVideoId = this.activeChannel.videoId || null;
