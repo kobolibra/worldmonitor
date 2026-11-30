@@ -38,14 +38,14 @@
   }
   if(!post)return;
 
-  var api=null,live=false,dead=false,tracks=[],lockedH=null,muted=false,paused=false;
-  var latency=NaN,lastRect="",bar=null,btnPlay=null,btnMute=null,fillEl=null,knobEl=null;
+  var api=null,live=false,disabled=false,session=0,currentUrl=null,failedUrl=null,tracks=[],lockedH=null,muted=false,paused=false;
+  var latency=NaN,edge=NaN,target=18,lastRect="",bar=null,btnPlay=null,btnMute=null,fillEl=null,knobEl=null;
   var badge=null,badgeTimer=null,badgeState=null;
   /* Kept as a mechanism rather than deleted: a shell can legitimately offer a
      feed a browser engine cannot decode. Empty because the one entry that was
      here could not be played on any of the three engines from this network. */
   var EXTRA=[];
-  var TARGET_LAT=18,BEHIND_LAT=28,BADGE_MS=1800;
+  var BADGE_MS=1800;
 
   /* ---------- Nbar auto-hide ----------
      The nbar hides after NBAR_TIMEOUT ms of mouse inactivity in non-cinema
@@ -141,9 +141,9 @@
     /* At or inside the target offset the knob sits flush right, which is what
        live looks like. Past it the knob retreats, but only across the last
        quarter: this is seconds behind an edge, not a position in a recording. */
-    var frac=1;if(isFinite(latency)&&latency>TARGET_LAT)frac=1-Math.min((latency-TARGET_LAT)/45,.26);
+    var frac=1;if(Number.isFinite(edge)&&edge>target)frac=1-Math.min((edge-target)/45,.26);
     var pct=Math.round(frac*1000)/10+"%";fillEl.style.width=pct;knobEl.style.left=pct;
-    if(bar)bar.classList.toggle("behind",isFinite(latency)&&latency>BEHIND_LAT);
+    if(bar)bar.classList.toggle("behind",Number.isFinite(edge)&&edge>(target+8));
   }
 
   function buildBar(){
@@ -220,22 +220,26 @@
     muted=!!d.muted;paused=!!d.paused;api.screen.classList.toggle("mutedState",muted);
     api.statRate.textContent=d.bps?"\u7801\u7387 "+rate(d.bps):"\u7801\u7387 \u2014";
     var buf=typeof d.buf==="number"&&isFinite(d.buf)?d.buf:NaN;api.statBuf.textContent=isFinite(buf)?"\u7f13\u51b2 "+buf.toFixed(1)+"s":"\u7f13\u51b2 \u2014";api.statBuf.classList.toggle("thin",isFinite(buf)&&buf<4);
-    latency=typeof d.lat==="number"&&isFinite(d.lat)?d.lat:NaN;api.statLat.textContent=isFinite(latency)?"\u5ef6\u8fdf "+latency.toFixed(1)+"s":"\u5ef6\u8fdf \u2014";api.statLat.title="\u5f53\u524d\u753b\u9762\u8ddd\u79bb\u76f4\u64ad\u8fb9\u7f18\u7684\u65f6\u95f4\u5dee";
-    var behind=isFinite(latency)&&latency>BEHIND_LAT;api.liveBtn.classList.toggle("behind",behind);api.liveTxt.textContent=behind?"\u56de\u5230\u76f4\u64ad":"LIVE";api.qRes.textContent=d.h?(d.w||"?")+"\u00d7"+d.h:"\u2014";sync();
+    latency=typeof d.lat==="number"&&Number.isFinite(d.lat)?d.lat:NaN;
+    edge=Number.isFinite(d.edge)?d.edge:(d.true?NaN:latency);
+    target=Number.isFinite(d.target)&&d.target>0?d.target:18;
+    api.statLat.textContent=Number.isFinite(latency)?(d.true?"节目延迟 ":"距直播边缘 ")+latency.toFixed(1)+"s":"延迟 —";
+    api.statLat.title="距直播边缘 "+(Number.isFinite(edge)?edge.toFixed(1)+"s":"—")+"\n目标 "+target.toFixed(1)+"s";
+    api.statLat.classList.toggle("catching",d.rate>1.01);
+    var behind=Number.isFinite(edge)&&edge>(target+8);api.liveBtn.classList.toggle("behind",behind);api.liveTxt.textContent=behind?"\u56de\u5230\u76f4\u64ad":"LIVE";api.qRes.textContent=d.h?(d.w||"?")+"\u00d7"+d.h:"\u2014";sync();
   }
 
   window.__bbgNativeEvent=function(json){
     var d;try{d=typeof json==="string"?JSON.parse(json):json;}catch(e){return;}if(!d||!api||!live)return;
+    if(typeof d.session==="number"&&d.session!==session)return;
     if(d.t==="loading")api.showLoading(d.msg||"\u6b63\u5728\u8fde\u63a5 Bloomberg \u76f4\u64ad\u2026");
     else if(d.t==="playing"){api.clearState();lastRect="";sendRect();placeBar();}
     else if(d.t==="tracks"){tracks=(d.list||[]).filter(function(t){return t&&t.h;}).sort(function(a,b){return b.h-a.h;});buildQuality();}
     else if(d.t==="stats")onStats(d);
     else if(d.t==="error")api.scheduleRetry("\u76f4\u64ad\u8fde\u63a5\u4e2d\u65ad",d.msg||"");
     else if(d.t==="fallback"){
-      /* The native player could not open this feed. Switch off for the session
-         and hand the picture back. WebKit's own controls return with the video
-         element, so both of ours have to go or the picture would carry two. */
-      dead=true;live=false;document.documentElement.classList.remove("native");post({a:"stop"});
+      // The web decoder takes over this feed. A different feed gets a fresh attempt.
+      failedUrl=currentUrl;disabled=d.permanent===true;live=false;document.documentElement.classList.remove("native");post({a:"stop"});
       if(badgeTimer){clearTimeout(badgeTimer);badgeTimer=null;}
       [bar,badge].forEach(function(x){if(x&&x.parentNode)x.parentNode.removeChild(x);});
       bar=badge=null;btnPlay=btnMute=fillEl=knobEl=null;badgeState=null;
@@ -245,26 +249,21 @@
 
   window.__bbgNative={
     start:function(url,handle){
-      if(dead)return false;api=handle;live=true;document.documentElement.classList.add("native");
+      if(disabled||url===failedUrl)return false;failedUrl=null;currentUrl=url;api=handle;live=true;session++;document.documentElement.classList.add("native");
       /* Hiding the element is also what stops app.js running a second telemetry
          loop and a second unmute path against a decoder that plays nothing. */
       try{api.video.pause();api.video.removeAttribute("src");api.video.load();}catch(e){}
       api.video.style.display="none";
-      tracks=[];lockedH=null;lastRect="";paused=false;latency=NaN;
+      tracks=[];lockedH=null;lastRect="";paused=false;latency=edge=NaN;target=18;
       api.qBtn.disabled=true;api.qMode.textContent="\u81ea\u52a8";api.qRes.textContent="\u2014";
-      buildBar();buildBadge();post({a:"play",url:url,muted:!api.wantSound()});sendRect();return true;
+      buildBar();buildBadge();post({a:"play",url:url,muted:!api.wantSound(),session:session});sendRect();return true;
     },
     active:function(){return live;},
-    /* app.js has to know whether this layer gave up, so it waits for hls.js
-       instead of assuming a player is already there. */
-    gaveUp:function(){return dead;},
+    canStart:function(url){return !disabled&&url!==failedUrl;},
     live:function(){if(!live)return false;post({a:"live"});return true;},
     togglePlay:function(){if(!live)return false;post({a:"toggle"});return true;},
     toggleMute:function(){if(!live)return false;post({a:"mute",on:!muted});return true;},
     setMuted:function(on){if(!live)return false;post({a:"mute",on:!!on});return true;},
     extraSources:EXTRA
   };
-  /* A getter, not a copied value: a snapshot taken here would read false for
-     the rest of the session, which is the same bug in a different spelling. */
-  try{Object.defineProperty(window.__bbgNative,"dead",{get:function(){return dead;},enumerable:false,configurable:true});}catch(e){window.__bbgNative.dead=false;}
 })();

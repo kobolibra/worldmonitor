@@ -7,107 +7,33 @@
 <meta name="theme-color" content="#06070a">
 <title>Bloomberg Live</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'%3E%3Crect width='108' height='108' fill='%23000'/%3E%3Cpath fill='%23fff' d='M32.22,28H53.01Q59.18,28 62.21,28.51Q65.24,29.03 67.64,30.66Q70.03,32.29 71.63,35.01Q73.23,37.72 73.23,41.09Q73.23,44.74 71.26,47.79Q69.29,50.84 65.92,52.37Q70.67,53.75 73.23,57.09Q75.78,60.42 75.78,64.92Q75.78,68.47 74.13,71.82Q72.48,75.18 69.62,77.18Q66.77,79.18 62.58,79.65Q59.96,79.93 49.92,80H32.22ZM42.72,36.65V48.68H49.6Q55.74,48.68 57.23,48.5Q59.92,48.18 61.47,46.64Q63.01,45.1 63.01,42.58Q63.01,40.17 61.68,38.66Q60.35,37.15 57.72,36.83Q56.16,36.65 48.75,36.65ZM42.72,57.33V71.24H52.44Q58.11,71.24 59.64,70.92Q61.98,70.49 63.45,68.84Q64.92,67.2 64.92,64.43Q64.92,62.09 63.79,60.46Q62.65,58.82 60.51,58.08Q58.36,57.33 51.2,57.33Z'/%3E%3C/svg%3E">
-<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="preconnect" href="https://www.bloomberg.com" crossorigin>
-<link rel="dns-prefetch" href="https://registry.npmmirror.com">
-<link rel="dns-prefetch" href="https://unpkg.com">
-
-<!-- Player bootstrap, first in the document so the preload scanner starts the
-     download immediately. Multi-CDN fallback; the static tag reports into it. -->
 <script>
 (function(){
-  var MIRRORS = [
-    "https://registry.npmmirror.com/hls.js/latest/files/dist/hls.min.js",
-    "https://unpkg.com/hls.js@1/dist/hls.min.js"
-  ];
-  var TIMEOUT = 6000;
-  var i = 0, settled = false, waiters = [], timer = null;
-  function settle(ok){
-    if(settled) return;
-    settled = true;
-    clearTimeout(timer);
-    var pending = waiters.slice(); waiters.length = 0;
-    pending.forEach(function(fn){ try{ fn(ok); }catch(e){} });
-  }
-  function next(){
-    clearTimeout(timer);
-    if(window.Hls) return settle(true);
-    if(i >= MIRRORS.length) return settle(false);
-    var el = document.createElement("script"), done = false;
-    function fail(){
-      if(done) return;
-      done = true;
-      try{ if(el.parentNode) el.parentNode.removeChild(el); }catch(e){}
-      next();
+  var pending = null;
+  window.__hlsReady = function(callback){
+    if(window.Hls) return callback(true);
+    if(pending){ pending.push(callback); return; }
+    pending = [callback];
+    var script = document.createElement("script"), timer;
+    function finish(){
+      if(!pending || !script.parentNode) return;
+      clearTimeout(timer);
+      script.remove();
+      var callbacks = pending;
+      pending = null;
+      callbacks.forEach(function(fn){ fn(!!window.Hls); });
     }
-    timer = setTimeout(fail, TIMEOUT);
-    el.async = true;
-    el.src = MIRRORS[i++];
-    el.onload = function(){ if(done) return; done = true; clearTimeout(timer); window.Hls ? settle(true) : fail(); };
-    el.onerror = fail;
-    document.head.appendChild(el);
-  }
-  window.__hlsOk   = function(){ window.Hls ? settle(true) : next(); };
-  window.__hlsFail = function(){ next(); };
-  window.__hlsReady = function(cb){
-    if(window.Hls) return cb(true);
-    if(settled) return cb(false);
-    waiters.push(cb);
+    script.async = true;
+    script.src = "vendor/hls-1.6.15.min.js";
+    script.onload = script.onerror = finish;
+    timer = setTimeout(finish, 8000);
+    document.head.appendChild(script);
   };
-  timer = setTimeout(function(){ if(!window.Hls) next(); }, TIMEOUT);
-})();
-</script>
-<script async src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js" onload="__hlsOk()" onerror="__hlsFail()"></script>
-
-<!-- Connection warm up. Asking for the master playlist early does the DNS
-     lookup, the TLS handshake and the manifest round trip while hls.js is still
-     in flight, and the variant addresses name the segment host so that
-     connection can be opened early too. Optional; wrapped throughout.
-
-     Full addresses rather than a filename appended to one base, so that a feed
-     which does not live on bloomberg.com can never be warmed up against the
-     wrong origin. Warming up the wrong origin is worse than none at all: it
-     opens a connection that will never be used and delays the one that will.
-     Any id not listed here simply gets no warm up. -->
-<script>
-(function(){
-  if(!window.fetch || !window.URL) return;
-  var BASE = "https://www.bloomberg.com/media-manifest/streams/";
-  var URLS = {
-    asia:    BASE + "asia.m3u8",
-    phoenix: BASE + "phoenix-us.m3u8",
-    us:      BASE + "us.m3u8",
-    eu:      BASE + "eu.m3u8",
-    aus:     BASE + "aus.m3u8"
-  };
-  var id = "asia";
-  try{ id = localStorage.getItem("bbg.source") || "asia"; }catch(e){}
-  var url = URLS[id] || URLS.asia;
-  function preconnect(origin){
-    try{
-      if(document.querySelector('link[rel="preconnect"][href="' + origin + '"]')) return;
-      var l = document.createElement("link");
-      l.rel = "preconnect"; l.href = origin; l.crossOrigin = "";
-      document.head.appendChild(l);
-    }catch(e){}
+  var bridge = window.webkit && window.webkit.messageHandlers;
+  if(!(bridge && bridge.bbgPlayer) && !(window.BbgPlayer && window.BbgPlayer.post)){
+    window.__hlsReady(function(){});
   }
-  try{
-    preconnect(new URL(url).origin);
-    fetch(url, {mode:"cors", credentials:"omit"}).then(function(r){
-      return r && r.ok ? r.text() : "";
-    }).then(function(txt){
-      if(!txt) return;
-      var lines = txt.split("\n"), seen = {}, found = 0;
-      for(var i = 0; i < lines.length && found < 2; i++){
-        var s = lines[i].trim();
-        if(!s || s.charAt(0) === "#") continue;
-        try{
-          var o = new URL(s, url).origin;
-          if(o && o.indexOf("http") === 0 && !seen[o]){ seen[o] = 1; found++; preconnect(o); }
-        }catch(e){}
-      }
-    })["catch"](function(){});
-  }catch(e){}
 })();
 </script>
 
@@ -541,7 +467,8 @@
      cached one of these files is entitled to keep serving it, so replacing the
      file alone does not reach a client that has been running for weeks - bump
      the number whenever the file behind it changes. -->
-<script src="native.js?v=5" defer></script>
-<script src="app.js?v=31" defer></script>
+<script src="native.js?v=6" defer></script>
+<script src="playback.js?v=1" defer></script>
+<script src="app.js?v=33" defer></script>
 </body>
 </html>
