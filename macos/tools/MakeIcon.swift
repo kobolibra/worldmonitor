@@ -1,5 +1,11 @@
 //
-// Draws the app icon: a black plate with a white capital B.
+// Draws the app icon: a black plate with a white capital B, and a red dot in
+// the corner - the same red, and the same meaning, as the LIVE indicator in
+// the window. The plate follows the macOS icon grid: an 824 point shape on a
+// 1024 canvas with a soft shadow beneath it, and a continuous-curvature
+// outline rather than a rounded rectangle, which is what makes the corners of
+// Apple's own icons read as one smooth curve instead of a straight edge with
+// a quarter circle bolted on.
 //
 // Earlier revisions built that B out of rounded rectangles by hand. That was
 // the wrong approach in principle, not just in execution — a letter is a
@@ -19,8 +25,28 @@
 import Cocoa
 import CoreText
 
-let plateColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
-let markColor  = NSColor.white
+let plateTop    = NSColor(srgbRed: 0x24 / 255.0, green: 0x24 / 255.0, blue: 0x28 / 255.0, alpha: 1)
+let plateMid    = NSColor(srgbRed: 0x0D / 255.0, green: 0x0D / 255.0, blue: 0x0F / 255.0, alpha: 1)
+let plateBottom = NSColor(srgbRed: 0x03 / 255.0, green: 0x03 / 255.0, blue: 0x04 / 255.0, alpha: 1)
+let markTop     = NSColor.white
+let markBottom  = NSColor(srgbRed: 0xDC / 255.0, green: 0xDC / 255.0, blue: 0xE0 / 255.0, alpha: 1)
+let liveColor   = NSColor(srgbRed: 1, green: 0x45 / 255.0, blue: 0x3A / 255.0, alpha: 1)
+
+/// A superellipse, |x|^n + |y|^n = 1. At n = 5 it is a close match for the
+/// continuous corners of the system icon shape.
+func squircle(in rect: CGRect, exponent n: CGFloat = 5, steps: Int = 360) -> CGPath {
+	let path = CGMutablePath()
+	let a = rect.width / 2, b = rect.height / 2
+	for i in 0..<steps {
+		let t = Double(i) / Double(steps) * 2 * Double.pi
+		let c = cos(t), s = sin(t), e = 2 / Double(n)
+		let x = rect.midX + a * CGFloat(Double(signOf: c, magnitudeOf: pow(abs(c), e)))
+		let y = rect.midY + b * CGFloat(Double(signOf: s, magnitudeOf: pow(abs(s), e)))
+		if i == 0 { path.move(to: CGPoint(x: x, y: y)) } else { path.addLine(to: CGPoint(x: x, y: y)) }
+	}
+	path.closeSubpath()
+	return path
+}
 
 // Cap height as a fraction of the plate. The mark is optically centred on its
 // cap height rather than on the font's line box, because a line box carries
@@ -74,9 +100,8 @@ func renderPNG(pixels: Int) -> Data? {
 	ctx.setShouldAntialias(true)
 	ctx.interpolationQuality = .high
 
-	// The plate. Apple's own icons leave a margin inside the canvas and use a
-	// generous corner radius; these numbers are expressed against a 1024 grid
-	// so every variant is the same drawing at a different resolution.
+	// The plate, on the 1024 grid so every variant is the same drawing at a
+	// different resolution.
 	let u = CGFloat(pixels) / 1024.0
 	let inset = 100.0 * u
 	let plateRect = CGRect(
@@ -85,34 +110,80 @@ func renderPNG(pixels: Int) -> Data? {
 		width: CGFloat(pixels) - inset * 2,
 		height: CGFloat(pixels) - inset * 2
 	)
-	ctx.setFillColor(plateColor.cgColor)
-	ctx.addPath(CGPath(
-		roundedRect: plateRect,
-		cornerWidth: 185.0 * u,
-		cornerHeight: 185.0 * u,
-		transform: nil
-	))
+	let plate = squircle(in: plateRect)
+	let space = CGColorSpace(name: CGColorSpace.sRGB)!
+
+	// Shadow first, cast by the plate itself.
+	ctx.saveGState()
+	ctx.setShadow(offset: CGSize(width: 0, height: -12 * u), blur: 28 * u,
+				  color: NSColor(white: 0, alpha: 0.32).cgColor)
+	ctx.addPath(plate)
+	ctx.setFillColor(plateBottom.cgColor)
 	ctx.fillPath()
+	ctx.restoreGState()
+
+	// A faint vertical falloff, lit from above.
+	ctx.saveGState()
+	ctx.addPath(plate)
+	ctx.clip()
+	if let fill = CGGradient(colorsSpace: space,
+							 colors: [plateTop.cgColor, plateMid.cgColor, plateBottom.cgColor] as CFArray,
+							 locations: [0, 0.55, 1]) {
+		ctx.drawLinearGradient(fill, start: CGPoint(x: 0, y: plateRect.maxY),
+							   end: CGPoint(x: 0, y: plateRect.minY), options: [])
+	}
+	ctx.restoreGState()
+
+	// A hairline edge, so the plate holds its shape on a dark Dock.
+	ctx.saveGState()
+	ctx.addPath(plate)
+	ctx.setStrokeColor(NSColor(white: 1, alpha: 0.08).cgColor)
+	ctx.setLineWidth(max(1, 3 * u))
+	ctx.strokePath()
+	ctx.restoreGState()
 
 	// The letter, scaled by its own ink bounds so it lands exactly on the
-	// intended cap height no matter which fallback font supplied it.
+	// intended cap height no matter which fallback font supplied it, and set a
+	// touch left of centre so that the letter and the dot balance as a pair.
 	if let g = glyph {
 		let box = g.boundingBoxOfPath
 		if box.height > 0 && box.width > 0 {
 			let target = plateRect.width * capFraction
 			let k = target / box.height
 			let drawnWidth = box.width * k
-			let x = plateRect.midX - drawnWidth / 2 - box.minX * k
-			let y = plateRect.midY - target / 2 - box.minY * k
+			let x = plateRect.midX - drawnWidth / 2 - box.minX * k - 22 * u
+			let y = plateRect.midY - target / 2 - box.minY * k - 4 * u
 			var t = CGAffineTransform(translationX: x, y: y).scaledBy(x: k, y: k)
 			if let scaled = g.copy(using: &t) {
-				ctx.setFillColor(markColor.cgColor)
+				ctx.saveGState()
 				ctx.addPath(scaled)
 				// Non-zero winding, which is what leaves the two counters open.
-				ctx.fillPath()
+				ctx.clip()
+				let ink = scaled.boundingBoxOfPath
+				if let face = CGGradient(colorsSpace: space,
+										 colors: [markTop.cgColor, markBottom.cgColor] as CFArray,
+										 locations: [0, 1]) {
+					ctx.drawLinearGradient(face, start: CGPoint(x: 0, y: ink.maxY),
+										   end: CGPoint(x: 0, y: ink.minY), options: [])
+				}
+				ctx.restoreGState()
 			}
 		}
 	}
+
+	// The live dot, with a soft glow. Below 64 pixels a glow is only mud, and
+	// the dot alone carries it.
+	let dot = CGPoint(x: plateRect.minX + plateRect.width * 0.775, y: plateRect.minY + plateRect.height * 0.745)
+	let r = 38 * u
+	if pixels >= 64, let glow = CGGradient(colorsSpace: space,
+											colors: [liveColor.withAlphaComponent(0.5).cgColor,
+													 liveColor.withAlphaComponent(0).cgColor] as CFArray,
+											locations: [0, 1]) {
+		ctx.drawRadialGradient(glow, startCenter: dot, startRadius: r * 0.6,
+							   endCenter: dot, endRadius: r * 2.4, options: [])
+	}
+	ctx.setFillColor(liveColor.cgColor)
+	ctx.fillEllipse(in: CGRect(x: dot.x - r, y: dot.y - r, width: r * 2, height: r * 2))
 
 	NSGraphicsContext.restoreGraphicsState()
 	return rep.representation(using: .png, properties: [:])

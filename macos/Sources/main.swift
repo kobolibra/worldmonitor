@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import Cocoa
+import Network
 import WebKit
 
 // The page is loaded from the network rather than bundled. The app is useless
@@ -12,8 +13,17 @@ let homeHost = "kobolibra.github.io"
 /// Remembered across launches: whether the viewer has handed the picture back
 /// to the page's own hls.js instead of AVFoundation.
 let engineDefaultsKey = "BBGUseWebDecoder"
+/// Remembered across launches: whether the main window floats over others.
+let floatDefaultsKey = "BBGFloatOnTop"
 
-let backdrop = NSColor(srgbRed: 0x0B / 255.0, green: 0x0C / 255.0, blue: 0x0E / 255.0, alpha: 1)
+/// A menu key equivalent for one of the arrow keys.
+private func arrowKey(_ code: Int) -> String {
+	String(Character(UnicodeScalar(UInt16(code))!))
+}
+
+/// Black, the colour of the letterbox the feed is mastered against, so the
+/// window behind the page, the page and the edges of the picture are one tone.
+let backdrop = NSColor.black
 
 /// Escape a string for embedding inside a JavaScript double-quoted literal.
 private func jsQuote(_ s: String) -> String {
@@ -33,12 +43,35 @@ private func jsQuote(_ s: String) -> String {
 	return "\"" + out + "\""
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
-	WKUIDelegate, WKScriptMessageHandler
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
+	NSMenuItemValidation, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler
 {
 
 	private var window: NSWindow!
-	private var web: WKWebView!
+	private var web: ShellWebView!
+
+	// MARK: Window chrome
+	//
+	// The picture is the window: the frame is held to the feed's aspect ratio
+	// and the page's chrome floats over it. These are the native halves of
+	// that - a blur under the control capsule, the window buttons that fade
+	// with the page's bars, and the overlay for a page that could not load.
+	private var hudGlass: HUDGlass!
+	private var overlay: ConnectionOverlay!
+	private var chromeVisible = true
+	private var glassWanted = false
+	private var aspect = NSSize(width: 16, height: 9)
+	private var titleObserver: NSKeyValueObservation?
+	private var pathMonitor: NWPathMonitor?
+	private var retryTimer: Timer?
+	private var pageLoaded = false
+	private var floatOnTop = UserDefaults.standard.bool(forKey: floatDefaultsKey)
+
+	// MARK: Menus fed by the page
+	private var sourceMenu: NSMenu!
+	private var sources: [(id: String, name: String)] = []
+	private var currentSource: String?
+	private let nowPlaying = NowPlaying()
 
 	// Held for the lifetime of the app. Releasing this token re-enables idle
 	// display sleep, so it must not be a local.
@@ -132,7 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		buildMenuBar()
 		buildWebView()
 		buildWindow()
-		stayAwake()
+		setAwake(true)
 
 		// When the PiP window is closed by the user (not by the toggle),
 		// restore the in-app picture.
@@ -142,7 +175,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			name: NSWindow.willCloseNotification,
 			object: nil)
 
+		// The keyboard's play key, AirPods and Control Center all route
+		// through the page, so they mean exactly what Space means there.
+		nowPlaying.onToggle = { [weak self] in self?.pageCommand("play") }
+		nowPlaying.onPlay = { [weak self] in
+			guard let self = self else { return }
+			if self.player == nil || self.userPaused { self.pageCommand("play") }
+		}
+		nowPlaying.onPause = { [weak self] in
+			guard let self = self else { return }
+			if self.player == nil || !self.userPaused { self.pageCommand("play") }
+		}
+		nowPlaying.register()
+
+		watchNetwork()
+		overlay.showLoading()
 		web.load(URLRequest(url: homeURL))
+	}
+
+	func applicationWillTerminate(_ note: Notification) {
+		nowPlaying.clear()
 	}
 
 	// MARK: - Web view
@@ -186,7 +238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		// second launch reuse the cached copy of hls.js instead of refetching it.
 		cfg.websiteDataStore = .default()
 
-		web = WKWebView(frame: .zero, configuration: cfg)
+		web = ShellWebView(frame: .zero, configuration: cfg)
 		web.navigationDelegate = self
 		web.uiDelegate = self
 		web.allowsBackForwardNavigationGestures = false
@@ -260,9 +312,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			if let v = o["v"] as? Double { player?.volume = Float(max(0, min(1, v))) }
 		case "pip":
 			togglePiP()
+		case "chrome":
+			applyChrome(o)
+		case "sources":
+			applySources(o)
 		default:
 			break
 		}
+	}
+
+	// MARK: - Chrome reported by the page
+
+	/// The page's bars are showing or hidden, and its capsule is here.
+	private func applyChrome(_ o: [String: Any]) {
+		if let hud = o["hud"] as? [String: Any],
+			let x = hud["x"] as? Double, let y = hud["y"] as? Double,
+			let w = hud["w"] as? Double, let h = hud["h"] as? Double,
+			w > 1, h > 1
+		{
+			// Top-left to bottom-left, exactly as for the stage rectangle.
+			let hostHeight = window?.contentView?.bounds.height ?? 0
+			let rect = CGRect(x: x, y: hostHeight - (y + h), width: w, height: h)
+			hudGlass.place(rect, cornerRadius: CGFloat((hud["r"] as? Double) ?? 16))
+			glassWanted = true
+		} else {
+			glassWanted = false
+		}
+		let visible = (o["visible"] as? Bool) ?? true
+		let changed = visible != chromeVisible
+		chromeVisible = visible
+		hudGlass.show(glassWanted && visible && player != nil && pipWindow == nil)
+		if changed { fadeWindowButtons(visible) }
+	}
+
+	/// The traffic lights go with the bars, so a picture left alone is only a
+	/// picture. In fullscreen the system already hides them.
+	private func fadeWindowButtons(_ visible: Bool, animated: Bool = true) {
+		guard let window = window, !window.styleMask.contains(.fullScreen) else { return }
+		let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+		let views = buttons.compactMap { window.standardWindowButton($0) }
+		let alpha: CGFloat = visible ? 1 : 0
+		guard animated else {
+			views.forEach { $0.alphaValue = alpha }
+			return
+		}
+		NSAnimationContext.runAnimationGroup { ctx in
+			ctx.duration = 0.32
+			views.forEach { $0.animator().alphaValue = alpha }
+		}
+	}
+
+	/// The page's list of feeds, for the menu bar and for Now Playing.
+	private func applySources(_ o: [String: Any]) {
+		guard let list = o["list"] as? [[String: Any]] else { return }
+		sources = list.compactMap { entry -> (id: String, name: String)? in
+			guard let id = entry["id"] as? String, let name = entry["name"] as? String else { return nil }
+			return (id: id, name: name)
+		}
+		currentSource = o["current"] as? String
+		rebuildSourceMenu()
+		// Tell the page the menu bar now owns Command-1 to Command-9.
+		web.evaluateJavaScript("window.__bbgMenuSources=true", completionHandler: nil)
+		updateNowPlaying()
+	}
+
+	private var currentSourceName: String? {
+		sources.first { $0.id == currentSource }?.name
+	}
+
+	/// Run one of the page's Mac commands. Everything the menu bar and the
+	/// media keys can do goes this way, so it behaves the same with either
+	/// decoder and the page's own state never falls out of step.
+	private func pageCommand(_ name: String, _ arg: Any? = nil) {
+		var argument = "null"
+		if let s = arg as? String { argument = jsQuote(s) }
+		else if let b = arg as? Bool { argument = b ? "true" : "false" }
+		else if let i = arg as? Int { argument = String(i) }
+		let js = "window.__bbgMac&&window.__bbgMac.command(\(jsQuote(name)),\(argument))"
+		web.evaluateJavaScript(js, completionHandler: nil)
 	}
 
 	// MARK: - Messages to the page
@@ -381,8 +508,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		player = nil
 		item = nil
 		videoView?.isHidden = true
+		hudGlass?.show(false, animated: false)
 		userPaused = false
 		governor.reset()
+		// With no native player the page's own decoder may be playing, and
+		// nothing here can tell whether it is paused; staying awake is the
+		// safe side of that.
+		setAwake(true)
 	}
 
 	private func setMuted(_ on: Bool) {
@@ -770,6 +902,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		let previouslyPaused = userPaused
 		userPaused = NativeLivePlayback.viewerPaused(previous: userPaused, started: everPlayed,
 													seeking: seekingToLive, status: control)
+		if userPaused != previouslyPaused {
+			// A paused picture is a still frame, and a still frame should let
+			// the display sleep like any other.
+			setAwake(!userPaused)
+			updateNowPlaying()
+		}
 		if userPaused || slept {
 			lastProgressAt = clock
 			startupBeganAt = clock
@@ -792,7 +930,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			let wantsPlayback = !userPaused && (pipView == nil || control != .paused)
 			NativeLivePlayback.firstFrame(player: p, item: it, wantsPlayback: wantsPlayback)
 			send(["t": "playing"])
+			updateNowPlaying()
 		}
+		if size.width > 0, size.height > 0 { matchAspect(size) }
 
 		let elapsed = clock - (everPlayed ? lastProgressAt : startupBeganAt)
 		if !userPaused && elapsed > (everPlayed ? 24 : startupDeadline) {
@@ -929,13 +1069,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
 	private func applyRect() {
 		guard let v = videoView, stageRect.width > 1, stageRect.height > 1 else { return }
+		// The page reports its stage after the fact, over IPC, so a picture
+		// that followed only those reports trailed the window edge through a
+		// live resize. On a Mac the stage is the whole window, and when the
+		// report says so the view is simply pinned to the window instead and
+		// AppKit resizes it in the same pass as everything else.
+		let bounds = v.superview?.bounds ?? .zero
+		let full = abs(stageRect.minX) < 2 && abs(stageRect.minY) < 2 &&
+			abs(stageRect.width - bounds.width) < 2 && abs(stageRect.height - bounds.height) < 2
 		// Layer geometry animates by default, which during a live resize shows up
 		// as the picture lagging behind the window edge.
 		CATransaction.begin()
 		CATransaction.setDisableActions(true)
-		v.frame = stageRect
+		v.autoresizingMask = full ? [.width, .height] : []
+		v.frame = full ? bounds : stageRect
 		playerLayer?.frame = v.bounds
 		CATransaction.commit()
+	}
+
+	// MARK: - Aspect
+
+	/// Hold the window to the picture's shape, as QuickTime Player does, so
+	/// the picture reaches every edge and nothing is left to letterbox.
+	private func matchAspect(_ size: CGSize) {
+		let next = NSSize(width: size.width, height: size.height)
+		guard abs(next.width / next.height - aspect.width / aspect.height) > 0.01 else { return }
+		aspect = next
+		window.aspectRatio = aspect
+		if !window.styleMask.contains(.fullScreen) { fitToAspect(animate: true) }
+	}
+
+	/// Keep the width and the top edge, change the height - and stay on the
+	/// visible part of the screen.
+	private func fitToAspect(animate: Bool) {
+		var frame = window.frame
+		let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? frame
+		var width = frame.width
+		var height = (width * aspect.height / aspect.width).rounded()
+		if height > visible.height {
+			height = visible.height
+			width = (height * aspect.width / aspect.height).rounded()
+		}
+		let top = frame.maxY
+		frame.size = NSSize(width: width, height: height)
+		frame.origin.y = min(top, visible.maxY) - height
+		frame.origin.y = max(frame.origin.y, visible.minY)
+		window.setFrame(frame, display: true, animate: animate)
+	}
+
+	/// The green button's zoom, held to the picture's shape.
+	func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
+		guard window === self.window else { return newFrame }
+		var width = newFrame.width
+		var height = (width * aspect.height / aspect.width).rounded()
+		if height > newFrame.height {
+			height = newFrame.height
+			width = (height * aspect.width / aspect.height).rounded()
+		}
+		return NSRect(x: newFrame.midX - width / 2, y: newFrame.maxY - height, width: width, height: height)
 	}
 
 	/// Draw the picture at the panel's resolution rather than at half of it.
@@ -965,8 +1156,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	// about: the green button, the View menu, a trackpad gesture. Telling the
 	// page either way is what keeps the bars, the rail label and the window in
 	// agreement no matter which one was used.
+	@objc private func windowWillEnterFullScreen() {
+		// In fullscreen the system slides the title bar down on demand; buttons
+		// left faded out would arrive invisible.
+		[NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+			.compactMap { window.standardWindowButton($0) }
+			.forEach { $0.alphaValue = 1 }
+	}
 	@objc private func windowEnteredFullScreen() { tellPage(cinema: true) }
-	@objc private func windowLeftFullScreen() { tellPage(cinema: false) }
+	@objc private func windowLeftFullScreen() {
+		tellPage(cinema: false)
+		fadeWindowButtons(chromeVisible, animated: false)
+	}
 
 	private func tellPage(cinema on: Bool) {
 		let js = "window.__bbgSetCinema && window.__bbgSetCinema(\(on ? "true" : "false"))"
@@ -979,7 +1180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		let style: NSWindow.StyleMask = [
 			.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView,
 		]
-		let initialFrame = NSRect(x: 0, y: 0, width: 1120, height: 726)
+		let initialFrame = NSRect(x: 0, y: 0, width: 1120, height: 630)
 
 		window = NSWindow(
 			contentRect: initialFrame,
@@ -992,9 +1193,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		window.titlebarAppearsTransparent = true
 		window.backgroundColor = backdrop
 		window.appearance = NSAppearance(named: .darkAqua)
-		window.minSize = NSSize(width: 640, height: 400)
+		window.minSize = NSSize(width: 640, height: 360)
 		window.isMovableByWindowBackground = true
 		window.collectionBehavior.insert(.fullScreenPrimary)
+		// Closing the window and reopening it from the Dock reuses this object.
+		// Released on close, the reopen handler would message a freed window.
+		window.isReleasedWhenClosed = false
+		window.delegate = self
+		// With a full size content view the frame and the content are the same
+		// rectangle, so holding the frame to 16:9 holds the picture to it.
+		window.aspectRatio = aspect
+		window.tabbingMode = .disallowed
+		if floatOnTop { window.level = .floating }
 
 		// The web view goes inside a plain container and is pinned to all four
 		// edges of it, rather than being handed to the window as its content view
@@ -1019,7 +1229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		// The picture goes in first, so the web view is drawn over it. Its frame
 		// is set from the rectangle the page reports and from nowhere else, which
 		// is why it carries no constraints of its own.
-		videoView = NSView(frame: .zero)
+		videoView = VideoView(frame: .zero)
 		videoView.wantsLayer = true
 		videoView.layer?.backgroundColor = NSColor.clear.cgColor
 		// Never redraw the view's backing layer during window state changes
@@ -1031,6 +1241,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		videoView.isHidden = true
 		host.addSubview(videoView)
 
+		// Between the picture and the page: the blur under the control capsule.
+		// It tracks the capsule, which is centred and pinned to the bottom, so
+		// these margins keep it there through a live resize until the page's
+		// next report lands.
+		hudGlass = HUDGlass(frame: .zero)
+		hudGlass.autoresizingMask = [.minXMargin, .maxXMargin, .maxYMargin]
+		host.addSubview(hudGlass)
+
 		web.translatesAutoresizingMaskIntoConstraints = false
 		host.addSubview(web)
 		NSLayoutConstraint.activate([
@@ -1040,9 +1258,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			web.bottomAnchor.constraint(equalTo: host.bottomAnchor),
 		])
 
+		// Above everything: shown only while the page is being fetched or could
+		// not be. It is opaque only when it has something to say.
+		overlay = ConnectionOverlay(frame: initialFrame)
+		overlay.autoresizingMask = [.width, .height]
+		overlay.onRetry = { [weak self] in self?.retryLoad() }
+		host.addSubview(overlay)
+
 		window.contentView = host
 
+		// The page's title, so the Window menu, Mission Control and the Dock
+		// name what is on screen - including when it is reconnecting.
+		titleObserver = web.observe(\.title, options: [.new]) { [weak self] web, _ in
+			let title = web.title ?? ""
+			self?.window.title = title.isEmpty ? "Bloomberg Live" : title
+		}
+
 		let centre = NotificationCenter.default
+		centre.addObserver(
+			self, selector: #selector(windowWillEnterFullScreen),
+			name: NSWindow.willEnterFullScreenNotification, object: window)
 		centre.addObserver(
 			self, selector: #selector(windowEnteredFullScreen),
 			name: NSWindow.didEnterFullScreenNotification, object: window)
@@ -1060,6 +1295,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		let restored = window.setFrameUsingName("BloombergLiveMain")
 		window.setFrameAutosaveName("BloombergLiveMain")
 		if !restored { window.center() }
+		// A frame saved by an earlier build carried two bars of chrome below
+		// and above the picture. Bring it to the picture's shape.
+		fitToAspect(animate: false)
 
 		window.makeKeyAndOrderFront(nil)
 		NSApp.activate(ignoringOtherApps: true)
@@ -1067,11 +1305,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
 	// MARK: - Power
 
-	private func stayAwake() {
-		// A news channel that blanks out mid sentence is not a news channel.
-		awakeToken = ProcessInfo.processInfo.beginActivity(
-			options: [.idleDisplaySleepDisabled, .userInitiated],
-			reason: "Playing a live video stream")
+	/// A news channel that blanks out mid sentence is not a news channel - but
+	/// one the viewer paused is a still frame, and holding the display awake
+	/// over a still frame is just a screen that never sleeps.
+	private func setAwake(_ on: Bool) {
+		if on, awakeToken == nil {
+			awakeToken = ProcessInfo.processInfo.beginActivity(
+				options: [.idleDisplaySleepDisabled, .userInitiated],
+				reason: "Playing a live video stream")
+		} else if !on, let token = awakeToken {
+			ProcessInfo.processInfo.endActivity(token)
+			awakeToken = nil
+		}
+	}
+
+	private func updateNowPlaying() {
+		nowPlaying.update(source: currentSourceName, playing: player == nil || !userPaused)
 	}
 
 	// MARK: - Engine switch
@@ -1099,95 +1348,162 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	}
 
 	private func updateEngineItem() {
-		engineItem?.title =
-			useWebDecoder ? "Use Native Decoder" : "Use Web Decoder (hls.js)"
+		engineItem?.state = useWebDecoder ? .on : .off
 	}
 
 	// MARK: - Menu bar
 
 	// Built by hand because the bundle carries no nib. Without a main menu the
 	// standard shortcuts, including Command Q, simply do not exist.
+	//
+	// In Chinese, because everything else the viewer reads in this app is.
+	// Shortcuts follow QuickTime Player where it has one for the same thing:
+	// Command-Up and Command-Down for volume, Option-Command-Down to mute.
 	private func buildMenuBar() {
 		let main = NSMenu()
 
-		let appItem = NSMenuItem()
-		main.addItem(appItem)
-		let appMenu = NSMenu()
-		appMenu.addItem(
-			withTitle: "About Bloomberg Live",
-			action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
-			keyEquivalent: "")
-		appMenu.addItem(.separator())
-		appMenu.addItem(
-			withTitle: "Hide Bloomberg Live",
-			action: #selector(NSApplication.hide(_:)),
-			keyEquivalent: "h")
-		let hideOthers = appMenu.addItem(
-			withTitle: "Hide Others",
-			action: #selector(NSApplication.hideOtherApplications(_:)),
-			keyEquivalent: "h")
-		hideOthers.keyEquivalentModifierMask = [.command, .option]
-		appMenu.addItem(.separator())
-		appMenu.addItem(
-			withTitle: "Quit Bloomberg Live",
-			action: #selector(NSApplication.terminate(_:)),
-			keyEquivalent: "q")
-		appItem.submenu = appMenu
+		func item(_ title: String, _ action: Selector?, _ key: String = "",
+				  _ mods: NSEvent.ModifierFlags = [.command], target: AnyObject? = nil) -> NSMenuItem {
+			let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
+			i.keyEquivalentModifierMask = mods
+			i.target = target
+			return i
+		}
+		func submenu(_ title: String) -> NSMenu {
+			let holder = NSMenuItem()
+			main.addItem(holder)
+			let menu = NSMenu(title: title)
+			holder.submenu = menu
+			return menu
+		}
 
-		let viewItem = NSMenuItem()
-		main.addItem(viewItem)
-		let viewMenu = NSMenu(title: "View")
-		let reload = NSMenuItem(
-			title: "Reload", action: #selector(reloadPage), keyEquivalent: "r")
-		reload.target = self
-		viewMenu.addItem(reload)
-		let hardReload = NSMenuItem(
-			title: "Reload Ignoring Cache",
-			action: #selector(hardReloadPage),
-			keyEquivalent: "r")
-		hardReload.keyEquivalentModifierMask = [.command, .shift]
-		hardReload.target = self
-		viewMenu.addItem(hardReload)
-		viewMenu.addItem(.separator())
-		let engine = NSMenuItem(
-			title: "Use Web Decoder (hls.js)",
-			action: #selector(toggleEngine),
-			keyEquivalent: "e")
-		engine.target = self
-		viewMenu.addItem(engine)
+		let appMenu = submenu("Bloomberg Live")
+		appMenu.addItem(item("\u{5173}\u{4e8e} Bloomberg Live", #selector(showAbout), target: self))
+		appMenu.addItem(.separator())
+		let services = item("\u{670d}\u{52a1}", nil)
+		let servicesMenu = NSMenu(title: "\u{670d}\u{52a1}")
+		services.submenu = servicesMenu
+		NSApp.servicesMenu = servicesMenu
+		appMenu.addItem(services)
+		appMenu.addItem(.separator())
+		appMenu.addItem(item("\u{9690}\u{85cf} Bloomberg Live", #selector(NSApplication.hide(_:)), "h"))
+		appMenu.addItem(item("\u{9690}\u{85cf}\u{5176}\u{4ed6}", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]))
+		appMenu.addItem(item("\u{5168}\u{90e8}\u{663e}\u{793a}", #selector(NSApplication.unhideAllApplications(_:))))
+		appMenu.addItem(.separator())
+		appMenu.addItem(item("\u{9000}\u{51fa} Bloomberg Live", #selector(NSApplication.terminate(_:)), "q"))
+
+		// 播放
+		let play = submenu("\u{64ad}\u{653e}")
+		play.addItem(item("\u{64ad}\u{653e}/\u{6682}\u{505c}", #selector(menuPlayPause), target: self))
+		play.addItem(item("\u{56de}\u{5230}\u{76f4}\u{64ad}", #selector(menuLive), "l", target: self))
+		play.addItem(.separator())
+		play.addItem(item("\u{589e}\u{5927}\u{97f3}\u{91cf}", #selector(menuVolumeUp), arrowKey(NSUpArrowFunctionKey), target: self))
+		play.addItem(item("\u{51cf}\u{5c0f}\u{97f3}\u{91cf}", #selector(menuVolumeDown), arrowKey(NSDownArrowFunctionKey), target: self))
+		play.addItem(item("\u{9759}\u{97f3}", #selector(menuMute), arrowKey(NSDownArrowFunctionKey), [.command, .option], target: self))
+		play.addItem(.separator())
+		play.addItem(item("\u{4fe1}\u{53f7}\u{8be6}\u{60c5}", #selector(menuDetails), "i", target: self))
+
+		// 信号源, filled in from the page's own list once it reports one.
+		sourceMenu = submenu("\u{4fe1}\u{53f7}\u{6e90}")
+		rebuildSourceMenu()
+
+		// 显示
+		let view = submenu("\u{663e}\u{793a}")
+		view.addItem(item("\u{8fdb}\u{5165}\u{5168}\u{5c4f}\u{5e55}", #selector(menuFullScreen), "f", [.command, .control], target: self))
+		view.addItem(item("\u{753b}\u{4e2d}\u{753b}", #selector(togglePiP), "p", [.command, .option], target: self))
+		view.addItem(item("\u{4fdd}\u{6301}\u{5728}\u{6700}\u{524d}\u{9762}", #selector(toggleFloat), "t", [.command, .option], target: self))
+		view.addItem(.separator())
+		let engine = item("\u{4f7f}\u{7528}\u{7f51}\u{9875}\u{89e3}\u{7801}\u{5668} (hls.js)", #selector(toggleEngine), "e", target: self)
+		view.addItem(engine)
 		engineItem = engine
 		updateEngineItem()
-		viewMenu.addItem(.separator())
-		let full = NSMenuItem(
-			title: "Enter Full Screen",
-			action: #selector(NSWindow.toggleFullScreen(_:)),
-			keyEquivalent: "f")
-		full.keyEquivalentModifierMask = [.command, .control]
-		viewMenu.addItem(full)
-		let pictureInPicture = NSMenuItem(
-			title: "Picture in Picture",
-			action: #selector(togglePiP),
-			keyEquivalent: "p")
-		pictureInPicture.target = self
-		pictureInPicture.keyEquivalentModifierMask = [.command, .option]
-		viewMenu.addItem(pictureInPicture)
-		viewItem.submenu = viewMenu
+		view.addItem(.separator())
+		view.addItem(item("\u{91cd}\u{65b0}\u{8f7d}\u{5165}", #selector(reloadPage), "r", target: self))
+		view.addItem(item("\u{5ffd}\u{7565}\u{7f13}\u{5b58}\u{91cd}\u{65b0}\u{8f7d}\u{5165}", #selector(hardReloadPage), "r", [.command, .shift], target: self))
 
-		let windowItem = NSMenuItem()
-		main.addItem(windowItem)
-		let windowMenu = NSMenu(title: "Window")
-		windowMenu.addItem(
-			withTitle: "Minimize",
-			action: #selector(NSWindow.performMiniaturize(_:)),
-			keyEquivalent: "m")
-		windowMenu.addItem(
-			withTitle: "Close",
-			action: #selector(NSWindow.performClose(_:)),
-			keyEquivalent: "w")
-		windowItem.submenu = windowMenu
+		// 窗口
+		let windowMenu = submenu("\u{7a97}\u{53e3}")
+		windowMenu.addItem(item("\u{6700}\u{5c0f}\u{5316}", #selector(NSWindow.performMiniaturize(_:)), "m"))
+		windowMenu.addItem(item("\u{7f29}\u{653e}", #selector(NSWindow.performZoom(_:))))
+		windowMenu.addItem(item("\u{5173}\u{95ed}", #selector(NSWindow.performClose(_:)), "w"))
+		windowMenu.addItem(.separator())
+		windowMenu.addItem(item("\u{524d}\u{7f6e}\u{5168}\u{90e8}\u{7a97}\u{53e3}", #selector(NSApplication.arrangeInFront(_:))))
 
 		NSApp.mainMenu = main
 		NSApp.windowsMenu = windowMenu
+	}
+
+	private func rebuildSourceMenu() {
+		guard let menu = sourceMenu else { return }
+		menu.removeAllItems()
+		if sources.isEmpty {
+			let waiting = NSMenuItem(title: "\u{6b63}\u{5728}\u{8f7d}\u{5165}\u{2026}", action: nil, keyEquivalent: "")
+			waiting.isEnabled = false
+			menu.addItem(waiting)
+			return
+		}
+		for (index, source) in sources.enumerated() {
+			let key = index < 9 ? String(index + 1) : ""
+			let entry = NSMenuItem(title: source.name, action: #selector(menuSelectSource(_:)), keyEquivalent: key)
+			entry.keyEquivalentModifierMask = [.command]
+			entry.target = self
+			entry.representedObject = source.id
+			entry.state = source.id == currentSource ? .on : .off
+			menu.addItem(entry)
+		}
+	}
+
+	@objc private func menuPlayPause() { pageCommand("play") }
+	@objc private func menuLive() { pageCommand("live") }
+	@objc private func menuVolumeUp() { pageCommand("volumeUp") }
+	@objc private func menuVolumeDown() { pageCommand("volumeDown") }
+	@objc private func menuMute() { pageCommand("mute") }
+	@objc private func menuDetails() { pageCommand("details") }
+	@objc private func menuFullScreen() { window.toggleFullScreen(nil) }
+	@objc private func menuSelectSource(_ sender: NSMenuItem) {
+		guard let id = sender.representedObject as? String else { return }
+		pageCommand("source", id)
+	}
+
+	@objc private func toggleFloat() {
+		floatOnTop.toggle()
+		UserDefaults.standard.set(floatOnTop, forKey: floatDefaultsKey)
+		window.level = floatOnTop ? .floating : .normal
+		pageCommand("pinned", floatOnTop)
+	}
+
+	func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+		switch menuItem.action {
+		case #selector(toggleFloat):
+			menuItem.state = floatOnTop ? .on : .off
+		case #selector(menuFullScreen):
+			menuItem.title = window.styleMask.contains(.fullScreen)
+				? "\u{9000}\u{51fa}\u{5168}\u{5c4f}\u{5e55}" : "\u{8fdb}\u{5165}\u{5168}\u{5c4f}\u{5e55}"
+		case #selector(togglePiP):
+			menuItem.state = pipWindow != nil ? .on : .off
+			return player != nil
+		case #selector(menuPlayPause), #selector(menuLive), #selector(menuVolumeUp),
+			 #selector(menuVolumeDown), #selector(menuMute), #selector(menuDetails),
+			 #selector(menuSelectSource(_:)):
+			return pageLoaded
+		default:
+			break
+		}
+		return true
+	}
+
+	@objc private func showAbout() {
+		let credits = NSMutableAttributedString(
+			string: "\u{5728} Mac \u{4e0a}\u{89c2}\u{770b} Bloomberg Television \u{516c}\u{5f00}\u{76f4}\u{64ad}\u{3002}\n\u{4e0e} Bloomberg L.P. \u{65e0}\u{5173}\u{3002}",
+			attributes: [
+				.font: NSFont.systemFont(ofSize: 11),
+				.foregroundColor: NSColor.secondaryLabelColor,
+			])
+		let centred = NSMutableParagraphStyle()
+		centred.alignment = .center
+		credits.addAttribute(.paragraphStyle, value: centred, range: NSRange(location: 0, length: credits.length))
+		NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+		NSApp.activate(ignoringOtherApps: true)
 	}
 
 	@objc private func reloadPage() {
@@ -1229,7 +1545,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 	}
 
 	func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+		pageLoaded = true
+		retryTimer?.invalidate()
+		retryTimer = nil
+		overlay.hide()
 		if window.styleMask.contains(.fullScreen) { tellPage(cinema: true) }
+	}
+
+	// MARK: - A page that did not arrive
+
+	func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+				 withError error: Error) {
+		pageFailed(error)
+	}
+
+	func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+		// After the page has committed its own player handles every failure
+		// worth reporting; only a page that never finished is ours to show.
+		if !pageLoaded { pageFailed(error) }
+	}
+
+	private func pageFailed(_ error: Error) {
+		let ns = error as NSError
+		// A navigation this app cancelled itself - an outside link handed to
+		// the browser, or a reload replacing a load - is not a failure.
+		if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+		if ns.domain == "WebKitErrorDomain" && ns.code == 102 { return }
+		pageLoaded = false
+		releasePlayer()
+		overlay.showFailure(error)
+		hudGlass.show(false, animated: false)
+		fadeWindowButtons(true, animated: false)
+		chromeVisible = true
+		// Keep trying on a slow clock as well, for networks that come back
+		// without the path monitor noticing a change - a captive portal that
+		// was just signed into, for one.
+		if retryTimer == nil {
+			let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in self?.retryLoad() }
+			RunLoop.main.add(timer, forMode: .common)
+			retryTimer = timer
+		}
+	}
+
+	private func retryLoad() {
+		guard !pageLoaded else { return }
+		overlay.showLoading()
+		web.load(URLRequest(url: homeURL, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 20))
+	}
+
+	private func watchNetwork() {
+		let monitor = NWPathMonitor()
+		monitor.pathUpdateHandler = { [weak self] path in
+			guard path.status == .satisfied else { return }
+			DispatchQueue.main.async {
+				guard let self = self, self.overlay.isShowingFailure else { return }
+				self.retryLoad()
+			}
+		}
+		monitor.start(queue: DispatchQueue(label: "com.bbglive.network"))
+		pathMonitor = monitor
+	}
+
+	/// The page's own process can be killed by the system under memory
+	/// pressure, or crash. WebKit leaves the view blank when that happens,
+	/// with the native picture still playing behind a page that no longer
+	/// knows about it. Start again from the top instead.
+	func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+		NSLog("Bloomberg Live: web content process ended; reloading")
+		releasePlayer()
+		pageLoaded = false
+		overlay.showLoading()
+		web.load(URLRequest(url: homeURL))
 	}
 
 	// target="_blank" would otherwise be swallowed silently.
@@ -1295,6 +1681,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 			contentRect: pipRect, styleMask: style, backing: .buffered,
 			defer: false)
 		w.title = "Bloomberg Live"
+		w.isReleasedWhenClosed = false
 		w.titleVisibility = .hidden
 		w.titlebarAppearsTransparent = true
 		w.isFloatingPanel = true
@@ -1324,6 +1711,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 		pipWindow = w
 		pipView = pv
 		videoView.isHidden = true
+		hudGlass.show(false, animated: false)
 		w.orderFrontRegardless()
 		send(["t": "pip", "on": true])
 	}

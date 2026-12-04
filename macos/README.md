@@ -22,7 +22,7 @@ Needs the Xcode command line tools and nothing else. Produces a universal
 Macs.
 
 CI runs the same script. There is no Xcode project, deliberately: the app is
-one Swift file, one plist and a generated icon, and a `.pbxproj` would be more
+a few Swift files, one plist and a generated icon, and a `.pbxproj` would be more
 lines of unreviewable generated XML than the app itself.
 
 ## The parts a naive wrapper gets wrong
@@ -36,6 +36,26 @@ lines of unreviewable generated XML than the app itself.
 | No keyboard shortcuts | The bundle has no nib, so the main menu is built in code. Without it even Command Q does not exist. |
 | White flash on launch | Dark window background plus `underPageBackgroundColor`. |
 | Window forgets its size | `setFrameUsingName` then `setFrameAutosaveName`, centring only when there is nothing to restore. |
+| Picture boxed in by chrome | The window is held to the feed's aspect ratio and the page's bars float over the picture, fading after a few idle seconds together with the traffic lights. Zoom keeps the shape too. |
+| Controls cannot blur a native picture | CSS `backdrop-filter` only samples the page. An `NSVisualEffectView` is placed under the control capsule at the rectangle the page reports. |
+| Window cannot be dragged | WKWebView swallows every mouse down. The top 52 pt strip moves the window and honours the title bar double-click setting. |
+| Media keys go to Music | `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter`, so the play key, AirPods and Control Center control this channel. |
+| Offline launch shows a black window | A native overlay explains the failure, retries on a timer and whenever `NWPathMonitor` sees the network return. A crashed web content process reloads. |
+| Display never sleeps | The idle-sleep assertion is held only while the native picture is playing, not while it is paused. |
+
+## Shortcuts
+
+| Key | Action |
+| --- | --- |
+| Space | Play or pause |
+| ⌘L | Back to live |
+| ↑ / ↓, ⌘↑ / ⌘↓ | Volume |
+| M, ⌥⌘↓ | Mute |
+| ⌘1 to ⌘5 | Switch source |
+| ⌘I or I | Signal details |
+| F, ⌃⌘F | Full screen |
+| P, ⌥⌘P | Picture in picture |
+| ⌥⌘T | Keep the window above others |
 
 ## Gatekeeper
 
