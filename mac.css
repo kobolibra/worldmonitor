@@ -1,276 +1,616 @@
-/* The video sits beneath WKWebView in the native shell. Keep the stage clear. */
-.mac-chrome {
-  --mac-surface: #151619;
-  --mac-panel: #1e2024;
-  --mac-ink: #eeeff2;
-  --mac-secondary: #a9abb4;
-  --mac-line: #34363d;
-  --mac-focus: #f1945c;
-  background: #0b0c0e;
+/* Bloomberg Live for macOS - the window chrome.
+
+   The picture is the window. The native shell draws the video in a layer
+   underneath a transparent WKWebView and locks the window to the feed's aspect
+   ratio, so the stage reaches every edge and there is no letterbox to light.
+   Everything below floats over that picture and gets out of the way: a scrim
+   along the top for the traffic lights, the title and the market clocks, and a
+   single control capsule along the bottom. Both fade after a few idle seconds
+   and return on any movement, as QuickTime Player and the TV app do.
+
+   Every rule is scoped to html.shell-mac, which the head script sets
+   synchronously, so the first paint is already this layout rather than the
+   browser layout reflowing into it once the deferred scripts run.
+
+   The capsule cannot blur the video with backdrop-filter: the video is a
+   native layer outside the page, and a backdrop filter only samples what the
+   page itself painted. So while AVPlayer owns the picture the shell places a
+   real NSVisualEffectView under the capsule (mac.js reports its rectangle),
+   and the page paints only a light tint on top. When hls.js owns the picture
+   the video is inside the page, and the ordinary backdrop filter does the job.
+   The tint alone is dark enough to stay legible if neither is available. */
+
+html.shell-mac {
+  --mk-ink: #f5f5f7;
+  --mk-ink-2: rgba(235, 235, 245, .64);
+  --mk-ink-3: rgba(235, 235, 245, .38);
+  --mk-hair: rgba(255, 255, 255, .12);
+  --mk-hover: rgba(255, 255, 255, .10);
+  --mk-press: rgba(255, 255, 255, .16);
+  --mk-live: #ff453a;
+  --mk-behind: #ff9f0a;
+  --mk-open: #30d158;
+  --mk-menu: rgba(38, 38, 41, .97);
+  --mk-hud-native: rgba(18, 18, 20, .38);
+  --mk-hud-web: rgba(24, 24, 27, .62);
+  --mk-radius: 16px;
+  --mk-ease: cubic-bezier(.25, .8, .25, 1);
+  --mk-font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', 'PingFang SC', sans-serif;
+  background: #000;
 }
-.mac-chrome body { background: #0b0c0e; }
-.mac-chrome .ambient { display: none; }
-.mac-chrome .app { animation: none; }
-.mac-chrome .bar,
-.mac-chrome .rail {
-  background: var(--mac-surface);
-  color: var(--mac-secondary);
+html.shell-mac body {
+  background: #000;
+  font-family: var(--mk-font);
+  font-feature-settings: 'tnum' 1;
+}
+html.shell-mac .ambient { display: none; }
+html.shell-mac .app { animation: none; }
+html.shell-mac body.idle,
+html.shell-mac body.idle * { cursor: none !important; }
+
+/* ---------- The stage takes the whole window ---------- */
+html.shell-mac .stage { position: absolute; inset: 0; }
+html.shell-mac .screen { background: transparent; }
+
+/* ---------- Top scrim: traffic lights, title, clocks ---------- */
+html.shell-mac body .bar {
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  z-index: 30;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 16px;
+  /* 80pt clears the three window buttons, which the shell fades with us. */
+  padding: 0 18px 0 80px;
+  border: 0;
+  background: linear-gradient(180deg, rgba(0, 0, 0, .62) 0%, rgba(0, 0, 0, .34) 52%, rgba(0, 0, 0, 0) 100%);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  color: var(--mk-ink);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .45);
+  transition: opacity .32s var(--mk-ease);
+}
+html.shell-mac.mac-fs body .bar { padding-left: 20px; }
+html.shell-mac body .bar::after,
+html.shell-mac .brand .mark { display: none; }
+html.shell-mac .brand { gap: 9px; }
+html.shell-mac .brand h1 {
+  font: 600 13px/1 var(--mk-font);
+  letter-spacing: -.005em;
+  color: var(--mk-ink);
+}
+html.shell-mac .brand .sep {
+  display: block;
+  width: 1px; height: 11px;
+  background: var(--mk-hair);
+}
+html.shell-mac .brand .sub {
+  display: block;
+  font: 600 9.5px/1 var(--mk-font);
+  letter-spacing: .16em;
+  color: var(--mk-ink-3);
+}
+html.shell-mac .clocks { gap: 18px; align-items: center; }
+html.shell-mac .clock { flex-direction: row; align-items: baseline; gap: 6px; cursor: default; }
+html.shell-mac .clock .tz {
+  font: 600 9px/1 var(--mk-font);
+  letter-spacing: .1em;
+  color: var(--mk-ink-3);
+}
+html.shell-mac .clock time {
+  font: 500 12px/1 var(--mk-font);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .01em;
+  color: var(--mk-ink);
+}
+/* The session is a dot. The words are in the tooltip. */
+html.shell-mac .clock .session {
+  align-self: center;
+  width: 5px; height: 5px;
+  padding: 0; border: 0; border-radius: 50%;
+  font-size: 0;
+  background: rgba(255, 255, 255, .26);
+}
+html.shell-mac .clock .session.on { background: var(--mk-open); box-shadow: 0 0 6px rgba(48, 209, 88, .55); }
+html.shell-mac .clock .session.pre { background: var(--mk-behind); }
+
+/* ---------- Bottom capsule ---------- */
+html.shell-mac body .rail {
+  position: fixed;
+  left: 50%; right: auto; bottom: 16px;
+  z-index: 30;
+  transform: translateX(-50%);
+  width: min(780px, calc(100% - 24px));
+  height: 52px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border-radius: var(--mk-radius);
+  background: var(--mk-hud-web);
+  -webkit-backdrop-filter: blur(30px) saturate(170%);
+  backdrop-filter: blur(30px) saturate(170%);
+  box-shadow:
+    inset 0 0 0 .5px var(--mk-hair),
+    inset 0 .5px 0 rgba(255, 255, 255, .10),
+    0 0 0 .5px rgba(0, 0, 0, .5),
+    0 12px 32px rgba(0, 0, 0, .32);
+  color: var(--mk-ink);
+  font: 500 12px/1 var(--mk-font);
+  letter-spacing: 0;
+  /* Opacity only. The native glass under the capsule fades in place, and a
+     capsule sliding over a glass that does not slide reads as a glitch. */
+  transition: opacity .32s var(--mk-ease);
+}
+html.shell-mac.native body .rail {
+  background: var(--mk-hud-native);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
-.mac-chrome .bar {
-  height: 42px;
-  gap: 18px;
-  padding: 0 16px 0 85px;
-  flex-wrap: nowrap;
-  border-bottom: 1px solid #2a2b31;
+html.shell-mac body.idle .bar,
+html.shell-mac body.idle .rail {
+  opacity: 0;
+  transform: none;
+  pointer-events: none;
 }
-.mac-chrome .bar::after,
-.mac-chrome .brand .mark,
-.mac-chrome .brand .sep,
-.mac-chrome .brand .sub { display: none; }
-.mac-chrome .brand h1 {
-  color: var(--mac-ink);
-  font: 650 13px/1 var(--font);
-  letter-spacing: 0;
-}
-.mac-chrome .clocks { gap: 18px; align-items: center; }
-.mac-chrome .clock { flex-direction: row; align-items: center; gap: 6px; }
-.mac-chrome .clock .tz {
-  color: var(--mac-secondary);
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: .07em;
-}
-.mac-chrome .clock time {
-  color: var(--mac-ink);
-  font: 500 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
-  letter-spacing: 0;
-}
-.mac-chrome .clock .session {
-  width: 4px;
-  height: 4px;
-  border: 0;
-  border-radius: 50%;
-  padding: 0;
-  font-size: 0;
-  background: #646775;
-}
-.mac-chrome .clock .session.on { background: #77d7a4; }
-.mac-chrome .clock .session.pre { background: #f1945c; }
+html.shell-mac body.idle .rail { transform: translateX(-50%); }
 
-.mac-chrome .rail {
-  display: grid;
-  grid-template-columns: minmax(114px, 1fr) auto minmax(114px, 1fr);
-  min-height: 54px;
-  padding: 8px 14px;
-  gap: 10px;
-  flex-wrap: nowrap;
-  border-top: 1px solid #2a2b31;
-  letter-spacing: 0;
-}
-.mac-chrome .rail > .sep-dot,
-.mac-chrome .rail > .keys,
-.mac-chrome .rail > #statRate,
-.mac-chrome .rail > #statBuf,
-.mac-chrome .rail > #statLat,
-.mac-chrome .rail > .spacer { display: none; }
-.mac-chrome .mac-playback,
-.mac-chrome .mac-signal,
-.mac-chrome .mac-actions { display: flex; align-items: center; flex: none; }
-.mac-chrome .mac-playback { gap: 4px; justify-self: start; }
-.mac-chrome .mac-signal { gap: 4px; justify-self: center; }
-.mac-chrome .mac-signal > .qsel { border-left: 1px solid var(--mac-line); padding-left: 4px; }
-.mac-chrome .live {
-  min-height: 30px;
-  border: 0;
-  border-radius: 6px;
-  padding: 0 8px;
-  background: transparent;
-  color: #8adcb3;
-  font-size: 10.5px;
-  letter-spacing: .06em;
-}
-.mac-chrome .live .dot { width: 6px; height: 6px; animation: none; }
-.mac-chrome .live.pending { color: var(--mac-secondary); }
-.mac-chrome .live.pending .dot { background: #878992; }
-.mac-chrome .live.behind { color: #f5ad82; letter-spacing: 0; }
-.mac-chrome .live.behind .dot { background: #f1945c; }
-.mac-chrome .live:enabled { cursor: pointer; }
-.mac-chrome .live:enabled:hover { background: #292b30; }
+html.shell-mac .rail > .sep-dot,
+html.shell-mac .rail > .keys,
+html.shell-mac .rail > #statRate,
+html.shell-mac .rail > #statBuf,
+html.shell-mac .rail > #statLat,
+html.shell-mac .rail > .spacer { display: none; }
 
-.mac-chrome .mac-actions { gap: 6px; justify-self: end; }
-.mac-chrome .mac-hide#fsBtn { display: inline-flex !important; }
-.mac-chrome :is(.mac-icon, #fsBtn) {
+html.shell-mac .mac-playback,
+html.shell-mac .mac-signal,
+html.shell-mac .mac-actions { display: flex; align-items: center; min-width: 0; }
+html.shell-mac .mac-playback { gap: 2px; justify-self: start; }
+html.shell-mac .mac-signal { gap: 2px; justify-self: center; }
+html.shell-mac .mac-actions { gap: 2px; justify-self: end; }
+html.shell-mac .mac-signal > .qsel { position: relative; padding-left: 3px; margin-left: 1px; }
+html.shell-mac .mac-signal > .qsel::before {
+  content: "";
+  position: absolute; left: 0; top: 50%;
+  width: 1px; height: 14px; margin-top: -7px;
+  background: var(--mk-hair);
+}
+
+/* Icon buttons. */
+html.shell-mac :is(.mac-icon, #fsBtn) {
   display: inline-grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  color: var(--mac-ink);
+  flex: none;
+  width: 32px; height: 32px;
+  margin: 0; padding: 0;
+  border: 0; border-radius: 8px;
   background: transparent;
-  cursor: pointer;
-  padding: 0;
-  margin: 0;
+  color: var(--mk-ink);
+  cursor: default;
+  transition: background-color .14s ease, transform .12s ease, opacity .14s ease, color .14s ease;
 }
-.mac-chrome #fsBtn { justify-content: center; }
-.mac-chrome .mac-icon svg,
-.mac-chrome #fsBtn svg { width: 18px; height: 18px; opacity: 1; }
-.mac-chrome #fsTxt { display: none; }
-.mac-chrome .mac-primary {
-  background: #2b2d33;
-  border-color: #383a42;
-}
-.mac-chrome :is(.mac-icon, #fsBtn):hover:not(:disabled) { background: #353740; }
-.mac-chrome .mac-icon:disabled { cursor: default; color: #666973; }
-.mac-chrome .mac-icon[aria-pressed="true"],
-.mac-chrome .mac-icon[aria-expanded="true"] { background: #39312e; color: #ffc4a0; }
-.mac-chrome .mac-icon .icon-off,
-.mac-chrome .mac-icon.is-off .icon-on { display: none; }
-.mac-chrome .mac-icon.is-off .icon-off { display: block; }
-.mac-chrome .mac-volume {
-  margin: 0 5px 0 2px;
-  width: 60px;
-  height: 22px;
+html.shell-mac .mac-hide#fsBtn { display: inline-grid !important; }
+html.shell-mac #fsTxt { display: none; }
+html.shell-mac :is(.mac-icon, #fsBtn) svg { width: 17px; height: 17px; display: block; opacity: 1; }
+html.shell-mac .mac-primary { width: 36px; height: 36px; }
+html.shell-mac .mac-primary svg { width: 20px; height: 20px; }
+html.shell-mac :is(.mac-icon, #fsBtn):hover:not(:disabled) { background: var(--mk-hover); }
+html.shell-mac :is(.mac-icon, #fsBtn):active:not(:disabled) { background: var(--mk-press); transform: scale(.94); }
+html.shell-mac .mac-icon:disabled { opacity: .32; }
+html.shell-mac .mac-icon[aria-pressed="true"],
+html.shell-mac .mac-icon[aria-expanded="true"] { background: var(--mk-press); }
+html.shell-mac .mac-icon .icon-off,
+html.shell-mac .mac-icon.is-off .icon-on { display: none; }
+html.shell-mac .mac-icon.is-off .icon-off { display: block; }
+html.shell-mac #fsBtn .fs-exit { display: none; }
+html.shell-mac.mac-fs #fsBtn .fs-enter { display: none; }
+html.shell-mac.mac-fs #fsBtn .fs-exit { display: block; }
+
+/* Volume. */
+html.shell-mac .mac-volume {
+  --level: 100%;
+  width: 76px; height: 24px;
+  margin: 0 6px 0 2px;
   -webkit-appearance: none;
   appearance: none;
   background: transparent;
-  cursor: pointer;
+  cursor: default;
 }
-.mac-chrome .mac-volume::-webkit-slider-runnable-track {
+html.shell-mac .mac-volume::-webkit-slider-runnable-track {
   height: 3px;
-  border-radius: 10px;
-  background: linear-gradient(to right, #c7c9d1 0 var(--level, 100%), #444650 var(--level, 100%) 100%);
+  border-radius: 3px;
+  background: linear-gradient(to right, rgba(255, 255, 255, .92) 0 var(--level), rgba(255, 255, 255, .22) var(--level) 100%);
+  transition: height .12s ease;
 }
-.mac-chrome .mac-volume::-webkit-slider-thumb {
+html.shell-mac .mac-volume::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 10px;
-  height: 10px;
-  margin-top: -3.5px;
+  width: 12px; height: 12px;
+  margin-top: -4.5px;
   border-radius: 50%;
-  background: #f6f6fa;
+  background: #fff;
+  box-shadow: 0 0 0 .5px rgba(0, 0, 0, .25), 0 1px 3px rgba(0, 0, 0, .45);
+  transition: transform .12s ease;
+}
+html.shell-mac .mac-volume:hover::-webkit-slider-thumb,
+html.shell-mac .mac-volume:active::-webkit-slider-thumb { transform: scale(1.12); }
+html.shell-mac .mac-volume.is-muted::-webkit-slider-runnable-track {
+  background: linear-gradient(to right, rgba(255, 255, 255, .38) 0 var(--level), rgba(255, 255, 255, .16) var(--level) 100%);
 }
 
-.mac-chrome .q-btn {
-  min-height: 32px;
+/* The live indicator. One colour carries meaning in this chrome, and it is
+   this one: red when the picture is the broadcast, amber when it has fallen
+   behind and a click will bring it back. */
+html.shell-mac .live {
+  display: inline-flex;
+  align-items: center;
   gap: 7px;
-  padding: 0 9px;
-  margin: 0;
-  border-radius: 7px;
-  font-size: 11.5px;
-  letter-spacing: 0;
-  color: var(--mac-secondary);
+  height: 28px;
+  margin: 0 2px 0 0;
+  padding: 0 10px 0 9px;
+  border: 0; border-radius: 8px;
+  background: transparent;
+  color: var(--mk-ink);
+  font: 700 11px/1 var(--mk-font);
+  letter-spacing: .07em;
+  white-space: nowrap;
+  cursor: default;
+  transition: background-color .14s ease, color .14s ease;
 }
-.mac-chrome .q-btn .q-mode,
-.mac-chrome #sName,
-.mac-chrome #qRes { color: var(--mac-ink); }
-.mac-chrome #sBtn .q-mode { color: var(--mac-secondary); }
-.mac-chrome .q-btn .q-thin { height: 10px; opacity: .22; }
-.mac-chrome .q-btn .q-chev { color: #d2d3da; opacity: .75; }
-.mac-chrome .q-btn:disabled .q-chev { opacity: 0; }
-.mac-chrome .rail .q-pop {
-  bottom: calc(100% + 11px);
-  padding: 7px;
-  background: var(--mac-panel);
-  border: 1px solid var(--mac-line);
-  border-radius: 10px;
+html.shell-mac .live .dot {
+  width: 7px; height: 7px;
+  background: var(--mk-live);
+  box-shadow: 0 0 0 0 rgba(255, 69, 58, .55);
+  animation: mkLive 2.4s ease-out infinite;
+}
+@keyframes mkLive {
+  0% { box-shadow: 0 0 0 0 rgba(255, 69, 58, .5); }
+  70%, 100% { box-shadow: 0 0 0 6px rgba(255, 69, 58, 0); }
+}
+html.shell-mac .live.pending { color: var(--mk-ink-2); letter-spacing: .02em; font-weight: 600; }
+html.shell-mac .live.pending .dot { background: rgba(255, 255, 255, .4); animation: none; }
+html.shell-mac .live.behind { color: var(--mk-behind); letter-spacing: .01em; font-weight: 600; }
+html.shell-mac .live.behind .dot { background: var(--mk-behind); animation: none; }
+html.shell-mac .live .behind-by { font-weight: 500; opacity: .78; margin-left: 2px; font-variant-numeric: tabular-nums; }
+html.shell-mac .live:enabled:hover { background: var(--mk-hover); }
+html.shell-mac .live:enabled:active { background: var(--mk-press); }
+
+/* Source and quality pickers. */
+html.shell-mac .rail .q-btn {
+  height: 28px;
+  min-height: 0;
+  gap: 6px;
+  margin: 0;
+  padding: 0 7px 0 9px;
+  border: 0; border-radius: 8px;
+  background: transparent;
+  color: var(--mk-ink);
+  font: 500 12px/1 var(--mk-font);
+  letter-spacing: .01em;
+  cursor: default;
+}
+html.shell-mac .rail .q-btn:hover:not(:disabled) { background: var(--mk-hover); border-color: transparent; color: var(--mk-ink); }
+html.shell-mac .rail .q-btn[aria-expanded="true"] { background: var(--mk-press); border-color: transparent; }
+html.shell-mac .rail .q-btn:disabled { color: var(--mk-ink-3); }
+html.shell-mac .rail .q-btn .q-thin,
+html.shell-mac #sBtn .q-mode { display: none; }
+html.shell-mac .rail .q-btn .q-chev { width: 8px; height: 8px; color: var(--mk-ink-3); opacity: 1; transform: rotate(180deg); }
+html.shell-mac .rail .q-btn[aria-expanded="true"] .q-chev { transform: none; }
+html.shell-mac .rail .q-btn:disabled .q-chev { opacity: 0; }
+/* The quality button names the picture on screen. An automatic pick carries a
+   small tag; a pinned rung that could not hold shows the lock and the rung it
+   fell to instead. */
+html.shell-mac #qBtn .q-mode { display: none; }
+html.shell-mac #qBtn.is-auto #qRes::before {
+  content: "自动";
+  display: inline-block;
+  margin-right: 6px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .32);
+  color: var(--mk-ink-2);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  vertical-align: 1px;
+}
+html.shell-mac #qBtn.fallen .q-mode { display: inline; color: var(--mk-behind); }
+html.shell-mac #qBtn.fallen #qRes { display: none; }
+
+/* ---------- Menus ---------- */
+@keyframes mkPop {
+  from { opacity: 0; transform: translate(-50%, 4px) scale(.985); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+@keyframes mkPopEnd {
+  from { opacity: 0; transform: translateY(4px) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+html.shell-mac .rail .q-pop {
+  left: 50%;
+  bottom: calc(100% + 18px);
+  width: 248px;
+  padding: 5px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--mk-menu);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
-  box-shadow: 0 12px 30px #0008;
+  box-shadow:
+    inset 0 0 0 .5px rgba(255, 255, 255, .13),
+    0 0 0 .5px rgba(0, 0, 0, .7),
+    0 18px 44px rgba(0, 0, 0, .5);
+  transform-origin: bottom center;
+  animation: mkPop .16s var(--mk-ease) both;
 }
-.mac-chrome .rail .q-head { letter-spacing: 0; font-size: 11px; }
-.mac-chrome .rail .q-rate { color: var(--mac-secondary); letter-spacing: 0; }
-.mac-chrome .rail .q-item { border-radius: 6px; }
-.mac-chrome .rail .q-item[aria-selected="true"] { background: #333239; }
-.mac-chrome .rail .q-pop.mac-details {
+html.shell-mac .rail #sMenu { width: 264px; }
+html.shell-mac .rail .q-head {
+  padding: 7px 10px 6px;
+  font: 600 11px/1 var(--mk-font);
+  letter-spacing: 0;
+  color: var(--mk-ink-3);
+}
+html.shell-mac .rail .q-head b { color: var(--mk-ink-3); font-weight: 600; letter-spacing: 0; }
+html.shell-mac .rail .q-head span { font-size: 10px; letter-spacing: .04em; }
+html.shell-mac .rail .q-list { gap: 0; }
+html.shell-mac .rail .q-item {
+  height: 30px;
+  gap: 8px;
+  padding: 0 10px 0 28px;
+  border-radius: 6px;
+  color: var(--mk-ink);
+  font: 400 13px/1 var(--mk-font);
+  cursor: default;
+  transition: none;
+}
+html.shell-mac .rail .q-item:hover,
+html.shell-mac .rail .q-item:focus { background: var(--mk-hover); color: #fff; outline: 0; }
+html.shell-mac .rail .q-item[aria-selected="true"] { background: transparent; font-weight: 500; }
+html.shell-mac .rail .q-item[aria-selected="true"]:hover,
+html.shell-mac .rail .q-item[aria-selected="true"]:focus { background: var(--mk-hover); }
+/* A checkmark, the way every menu on this platform marks the current choice. */
+html.shell-mac .rail .q-bar {
+  left: 10px; top: 50%;
+  width: 11px; height: 11px;
+  margin-top: -5.5px;
+  border-radius: 0;
+  background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 6.4 4.8 9.2 10 3' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  transform: none;
+  opacity: 0;
+  transition: none;
+}
+html.shell-mac .rail .q-item[aria-selected="true"] .q-bar { opacity: 1; transform: none; }
+html.shell-mac .rail .q-rate { color: var(--mk-ink-3); font-size: 11.5px; letter-spacing: 0; }
+html.shell-mac .rail .q-badge,
+html.shell-mac .rail .q-badge.is-fhd {
+  padding: 2px 4px;
+  border-radius: 4px;
+  background: transparent;
+  box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .34);
+  color: var(--mk-ink-2);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: .04em;
+}
+html.shell-mac .rail .q-key {
+  flex: none;
+  min-width: 14px;
+  color: var(--mk-ink-3);
+  font-size: 11.5px;
+  text-align: right;
+}
+html.shell-mac .rail .q-foot {
+  margin: 4px 0 0;
+  padding: 8px 10px 5px;
+  border-top: .5px solid var(--mk-hair);
+  color: var(--mk-ink-3);
+  font-size: 11px;
+  line-height: 1.5;
+  letter-spacing: 0;
+}
+
+/* ---------- Signal details ---------- */
+html.shell-mac .rail .q-pop.mac-details {
   left: auto;
-  right: 0;
-  width: 230px;
-  padding: 13px;
+  right: -4px;
+  width: 268px;
+  padding: 14px 14px 12px;
+  transform-origin: bottom right;
+  animation-name: mkPopEnd;
 }
 .mac-details-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 10px;
+  padding-bottom: 12px;
 }
-.mac-details-head strong { color: var(--mac-ink); font-size: 12px; font-weight: 650; }
-.mac-details-head span { color: var(--mac-secondary); font-size: 10px; }
-.mac-details dl div {
+.mac-details-head strong { color: var(--mk-ink); font: 600 13px/1 var(--mk-font); }
+.mac-details-head span {
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, .08);
+  color: var(--mk-ink-2);
+  font: 600 10px/1 var(--mk-font);
+  letter-spacing: .03em;
+}
+.mac-spark {
+  position: relative;
+  height: 46px;
+  margin: 0 0 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .045);
+  overflow: hidden;
+}
+.mac-spark svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.mac-spark .spark-line { fill: none; stroke: rgba(255, 255, 255, .86); stroke-width: 1.4; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.mac-spark .spark-fill { fill: rgba(255, 255, 255, .08); stroke: none; }
+.mac-spark .spark-floor { stroke: rgba(255, 159, 10, .55); stroke-width: 1; stroke-dasharray: 2 3; vector-effect: non-scaling-stroke; }
+.mac-spark-label {
+  position: absolute; left: 8px; top: 7px;
+  color: var(--mk-ink-3);
+  font: 500 10px/1 var(--mk-font);
+}
+.mac-spark-value {
+  position: absolute; right: 8px; top: 7px;
+  color: var(--mk-ink);
+  font: 600 10.5px/1 var(--mk-font);
+  font-variant-numeric: tabular-nums;
+}
+html.shell-mac .mac-details dl { display: grid; gap: 0; }
+html.shell-mac .mac-details dl div {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  gap: 9px;
-  border-top: 1px solid var(--mac-line);
-  padding-top: 8px;
-  margin-top: 8px;
+  gap: 12px;
+  padding: 7px 0;
+  margin: 0;
+  border-top: .5px solid var(--mk-hair);
 }
-.mac-details dl div:first-child { margin-top: 0; }
-.mac-details dt { color: var(--mac-secondary); }
-.mac-details dd {
-  color: var(--mac-ink);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+html.shell-mac .mac-details dl div:first-child { border-top: 0; padding-top: 0; }
+html.shell-mac .mac-details dt { color: var(--mk-ink-2); font: 400 12px/1.2 var(--mk-font); }
+html.shell-mac .mac-details dd {
+  color: var(--mk-ink);
+  font: 500 12px/1.2 var(--mk-font);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
-.mac-chrome :focus-visible { outline: 2px solid var(--mac-focus); outline-offset: 2px; }
+html.shell-mac .mac-details dd.warn { color: var(--mk-behind); }
 
-.mac-chrome .state {
-  max-width: min(360px, calc(100% - 32px));
-  padding: 20px;
-  gap: 11px;
-  border-radius: 12px;
-  border-color: #41434c;
-  background: #1a1b20;
-  box-shadow: 0 12px 28px #0007;
+/* ---------- Connection state ---------- */
+html.shell-mac .state {
+  max-width: min(340px, calc(100% - 40px));
+  padding: 0;
+  gap: 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
-.mac-chrome .stateText { color: var(--mac-ink); letter-spacing: 0; }
-.mac-chrome .stateSub { color: var(--mac-secondary); overflow-wrap: anywhere; }
-.mac-chrome .spinner { width: 20px; height: 20px; border-width: 2px; }
-.mac-chrome .mac-float-note:not([hidden]) {
+html.shell-mac .state .spinner {
+  width: 22px; height: 22px;
+  border: 2px solid rgba(255, 255, 255, .16);
+  border-top-color: rgba(255, 255, 255, .9);
+  animation-duration: .9s;
+}
+html.shell-mac .stateText {
+  color: var(--mk-ink-2);
+  font: 500 13px/1.35 var(--mk-font);
+  letter-spacing: 0;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .6);
+}
+html.shell-mac .stateSub {
+  color: var(--mk-ink-3);
+  font: 400 11.5px/1.5 var(--mk-font);
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+html.shell-mac .state.error {
+  padding: 22px 26px 20px;
+  border-radius: 14px;
+  background: var(--mk-menu);
+  box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .13), 0 0 0 .5px rgba(0, 0, 0, .7), 0 18px 44px rgba(0, 0, 0, .5);
+}
+html.shell-mac .state.error .stateText { color: var(--mk-ink); text-shadow: none; }
+html.shell-mac .state .glyph { width: 26px; height: 26px; color: var(--mk-behind); }
+html.shell-mac .retryNow {
+  height: 28px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, .14);
+  color: var(--mk-ink);
+  font: 500 12.5px/1 var(--mk-font);
+  cursor: default;
+  transition: background-color .14s ease;
+}
+html.shell-mac .retryNow:hover { background: rgba(255, 255, 255, .2); border-color: transparent; }
+
+/* ---------- Picture in picture ---------- */
+html.shell-mac .mac-float-note:not([hidden]) {
   position: absolute;
   inset: 0;
+  z-index: 4;
   display: grid;
   place-content: center;
   justify-items: center;
-  gap: 12px;
-  background: #0b0c0e;
-  color: var(--mac-secondary);
-  font-size: 13px;
+  gap: 14px;
+  background: radial-gradient(60% 60% at 50% 45%, #17171a 0%, #0a0a0b 100%);
+  color: var(--mk-ink-2);
+  font: 500 13px/1 var(--mk-font);
 }
-.mac-chrome .mac-float-note svg { width: 34px; height: 34px; color: #7f828b; }
-.mac-chrome .mac-float-note button {
-  border: 1px solid var(--mac-line);
-  border-radius: 6px;
-  background: var(--mac-surface);
-  color: var(--mac-ink);
-  font: inherit;
-  padding: 6px 10px;
-  cursor: pointer;
+html.shell-mac .mac-float-note svg { width: 44px; height: 44px; color: var(--mk-ink-3); }
+html.shell-mac .mac-float-note p { margin: 0 0 2px; }
+html.shell-mac .mac-float-note button {
+  height: 28px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, .12);
+  color: var(--mk-ink);
+  font: 500 12.5px/1 var(--mk-font);
+  cursor: default;
 }
-.mac-chrome .mac-float-note button:hover { background: var(--mac-panel); }
+html.shell-mac .mac-float-note button:hover { background: rgba(255, 255, 255, .18); }
 
-.mac-chrome body.cinema .bar { padding-left: 16px; }
-.mac-chrome body.cinema .bar,
-.mac-chrome body.cinema .rail { background: #151619ed; }
-.mac-chrome body.cinema .rail { padding: 8px 14px; }
-.mac-chrome body.cinema.idle :is(.bar, .rail) { visibility: hidden; }
+/* ---------- On-screen display ----------
+   A brief acknowledgement for anything changed from the keyboard or the menu
+   bar, where there is no control under the pointer to show the new state. */
+.mac-osd {
+  position: fixed;
+  top: 62px; left: 50%;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 34px;
+  padding: 0 16px 0 13px;
+  border-radius: 17px;
+  background: rgba(28, 28, 31, .9);
+  box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .13), 0 0 0 .5px rgba(0, 0, 0, .6), 0 10px 28px rgba(0, 0, 0, .4);
+  color: var(--mk-ink);
+  font: 500 12.5px/1 var(--mk-font);
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, -4px);
+  transition: opacity .18s ease, transform .22s var(--mk-ease);
+}
+.mac-osd.on { opacity: 1; transform: translate(-50%, 0); }
+.mac-osd svg { width: 15px; height: 15px; flex: none; }
+.mac-osd .osd-meter {
+  width: 96px; height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, .2);
+  overflow: hidden;
+}
+.mac-osd .osd-meter i { display: block; height: 100%; background: #fff; border-radius: 2px; }
+.mac-osd .osd-meter[hidden] { display: none; }
 
-@media (max-width: 860px) {
-  .mac-chrome .clock { gap: 5px; }
-  .mac-chrome .clocks { gap: 10px; }
+html.shell-mac :focus-visible { outline: 2px solid rgba(255, 255, 255, .75); outline-offset: 1px; border-radius: 8px; }
+html.shell-mac .q-item:focus-visible { outline: 0; }
+
+/* ---------- Narrow windows ---------- */
+@media (max-width: 900px) {
+  html.shell-mac .brand .sep,
+  html.shell-mac .brand .sub { display: none; }
+  html.shell-mac .clocks { gap: 14px; }
 }
 @media (max-width: 760px) {
-  .mac-chrome .mac-volume { width: 44px; }
+  html.shell-mac .mac-volume { width: 56px; }
+  html.shell-mac body .rail { padding: 0 6px; gap: 4px; }
 }
-@media (max-width: 660px) {
-  .mac-chrome .rail { column-gap: 6px; padding-inline: 9px; }
-  .mac-chrome #sBtn .q-mode,
-  .mac-chrome #sBtn .q-thin,
-  .mac-chrome #qBtn .q-thin,
-  .mac-chrome #qRes { display: none; }
-  .mac-chrome .mac-actions { gap: 3px; }
-  .mac-chrome .mac-signal { gap: 2px; }
+@media (max-width: 680px) {
+  html.shell-mac body .bar { padding-right: 14px; }
+  html.shell-mac #qBtn.is-auto #qRes::before { display: none; }
+  html.shell-mac .live .behind-by { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.shell-mac .live .dot { animation: none; }
 }

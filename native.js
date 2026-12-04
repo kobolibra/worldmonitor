@@ -245,10 +245,12 @@
     api.statLat.textContent=Number.isFinite(latency)?(d.true?"节目延迟 ":edgeLabel+" ")+latency.toFixed(1)+"s":"延迟 —";
     api.statLat.title=edgeLabel+" "+(Number.isFinite(edge)?edge.toFixed(1)+"s":"—")+"\n目标 "+target.toFixed(1)+"s";
     api.statLat.classList.toggle("catching",d.rate>1.01);
-    var behind=Number.isFinite(edge)&&edge>(target+8);api.liveBtn.classList.toggle("behind",behind);api.liveTxt.textContent=behind?"\u56de\u5230\u76f4\u64ad":"LIVE";api.qRes.textContent=d.h?(d.w||"?")+"\u00d7"+d.h:"\u2014";sync();
+    var behind=Number.isFinite(edge)&&edge>(target+8);api.liveBtn.classList.toggle("behind",behind);api.liveTxt.textContent=behind?"\u56de\u5230\u76f4\u64ad":"LIVE";
+    api.qRes.textContent=d.h?(shell==="mac"?d.h+"p":(d.w||"?")+"\u00d7"+d.h):"\u2014";sync();
     if(window.__bbgMacChrome){
-      window.__bbgMacChrome.updatePlayback({behind:behind});
-      window.__bbgMacChrome.updateSignal({bitrate:d.bps, buffer:buf, delay:d.true?latency:NaN, edge:edge, edgeKind:d.edgeKind||"seekable"});
+      window.__bbgMacChrome.updatePlayback({behind:behind, behindBy:edge-target});
+      window.__bbgMacChrome.updateSignal({bitrate:d.bps, buffer:buf, delay:d.true?latency:NaN, edge:edge,
+        edgeKind:d.edgeKind||"seekable", net:d.net, w:d.w, h:d.h});
     }
   }
 
@@ -294,7 +296,7 @@
         post({a:"volume",v:volume});
         if(window.__bbgMacChrome){
           window.__bbgMacChrome.updatePlayback({native:true, pip:false, behind:false, decoder:"AVPlayer"});
-          window.__bbgMacChrome.updateSignal({edgeKind:"seekable"});
+          window.__bbgMacChrome.updateSignal({edgeKind:"seekable", reset:true});
           sync();
         }
       }
