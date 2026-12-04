@@ -195,13 +195,15 @@ html.shell-mac :is(.mac-icon, #fsBtn) {
 html.shell-mac .mac-hide#fsBtn { display: inline-grid !important; }
 html.shell-mac #fsTxt { display: none; }
 html.shell-mac :is(.mac-icon, #fsBtn) svg { width: 17px; height: 17px; display: block; opacity: 1; }
-html.shell-mac .mac-primary { width: 36px; height: 36px; }
-html.shell-mac .mac-primary svg { width: 20px; height: 20px; }
+/* :is() takes the specificity of its strongest argument, the ID, so every
+   modifier of the rule above has to be written with an ID or an :is() too. */
+html.shell-mac #macPlay { width: 36px; height: 36px; }
+html.shell-mac #macPlay svg { width: 20px; height: 20px; }
 html.shell-mac :is(.mac-icon, #fsBtn):hover:not(:disabled) { background: var(--mk-hover); }
 html.shell-mac :is(.mac-icon, #fsBtn):active:not(:disabled) { background: var(--mk-press); transform: scale(.94); }
-html.shell-mac .mac-icon:disabled { opacity: .32; }
-html.shell-mac .mac-icon[aria-pressed="true"],
-html.shell-mac .mac-icon[aria-expanded="true"] { background: var(--mk-press); }
+html.shell-mac :is(.mac-icon, #fsBtn):disabled { opacity: .32; }
+html.shell-mac :is(.mac-icon, #fsBtn)[aria-pressed="true"],
+html.shell-mac :is(.mac-icon, #fsBtn)[aria-expanded="true"] { background: var(--mk-press); }
 html.shell-mac .mac-icon .icon-off,
 html.shell-mac .mac-icon.is-off .icon-on { display: none; }
 html.shell-mac .mac-icon.is-off .icon-off { display: block; }
