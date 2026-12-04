@@ -34,7 +34,12 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    # Intel, not arm64. swiftc is given both targets explicitly, so the bundle
+    # is the same universal binary either way; what differs is whether a
+    # runner turns up. In December 2026 the hosted arm64 pool dropped every
+    # attempt at this job after fifteen minutes in the queue ("not acquired by
+    # Runner"), which meant no build, no check and no release at all.
+    runs-on: macos-15-intel
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -127,7 +132,7 @@ jobs:
           {
             echo "### macOS build report: ${{ job.status }}"
             echo
-            echo "Runner: macos-15. Swift: $(swiftc --version | head -n 1)"
+            echo "Runner: macos-15-intel. Swift: $(swiftc --version | head -n 1)"
             echo
             echo "#### Playback governor self-test"
             echo
