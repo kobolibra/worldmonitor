@@ -298,7 +298,11 @@
      first button on the rail. */
   var parkedFocus = null;
 
-  function inCinema(){ return body.classList.contains("cinema"); }
+  /* On a Mac the picture is always the whole window and the chrome always
+     floats over it, so the floating layout is permanent there and fullscreen
+     is tracked on its own. Everywhere else the two are the same thing. */
+  var fullscreenOn = false;
+  function inCinema(){ return !!MAC || body.classList.contains("cinema"); }
   function isCtrl(el){
     return !!(el && el.classList &&
       (el.classList.contains("q-btn") || el.classList.contains("live")));
@@ -368,7 +372,9 @@
     }catch(e){}
   }
   function setCinema(on){
-    body.classList.toggle("cinema", !!on);
+    fullscreenOn = !!on;
+    body.classList.toggle("cinema", !!on || !!MAC);
+    if(MAC) document.documentElement.classList.toggle("mac-fs", !!on);
     fsTxt.textContent = on ? "\u9000\u51fa\u5168\u5c4f" : "\u5168\u5c4f";
     fsBtn.setAttribute("aria-label", fsTxt.textContent);
     fsBtn.title = fsTxt.textContent + "（F）";
@@ -385,7 +391,7 @@
     }
   }
   function toggleFullscreen(){
-    var on = !inCinema();
+    var on = !fullscreenOn;
     setCinema(on);
     if(hostFs()) return;
     if(inWebViewShell || isTv) return;
@@ -405,9 +411,13 @@
      so the green button and the menu item agree with the rail button. */
   window.__bbgSetCinema = function(on){
     if(isTv) return;
-    if(!!on === inCinema()) return;
+    if(!!on === fullscreenOn) return;
     setCinema(!!on);
   };
+  /* For the Mac controls: hide the chrome as soon as the pointer leaves the
+     window, and bring it back for a command from the menu bar. */
+  window.__bbgIdle = {wake:function(){ wake(); }, sleep:function(){ sleep(); }};
+  if(MAC) setCinema(false);
 
   screenEl.addEventListener("dblclick", toggleFullscreen);
   fsBtn.addEventListener("click", function(e){
@@ -519,6 +529,7 @@
       b.setAttribute("aria-selected", b.getAttribute("data-src") === s.id ? "true" : "false");
     });
     sName.textContent = s.name;
+    if(MAC) MAC.setSources(SOURCES, s.id);
     /* A deliberate restart, not a failure: clear the backoff ladder, and drop
        the native src too or Safari keeps decoding the old feed underneath. */
     retryCount = 0;
@@ -526,6 +537,7 @@
     playHls();
   }
   buildSourceMenu();
+  if(MAC) MAC.setSources(SOURCES, currentSource.id);
 
   /* ---------- Quality, built from real manifest levels ---------- */
   function levelLabel(l){ return l.height ? (l.height + "p") : (Math.round((l.bitrate || 0) / 1000) + "k"); }
@@ -703,7 +715,8 @@
   /* On the auto row, report the rung the ladder has actually settled on. */
   function updateActiveRate(){
     var lv = (hls && hls.levels && hls.currentLevel >= 0) ? hls.levels[hls.currentLevel] : null;
-    qRes.textContent = lv ? ((lv.width || "?") + "\u00d7" + (lv.height || "?")) : "\u2014";
+    if(MAC) qRes.textContent = lv && lv.height ? (lv.height + "p") : "\u2014";
+    else qRes.textContent = lv ? ((lv.width || "?") + "\u00d7" + (lv.height || "?")) : "\u2014";
     var row = qList.querySelector('.q-item[aria-selected="true"]');
     if(!row || row.getAttribute("data-level") !== "auto") return;
     var cell = row.querySelector(".q-rate");
@@ -839,7 +852,10 @@
     screenEl.classList.toggle("mutedState", video.muted);
 
     if(NAT && NAT.start(streamUrl(), NATIVE_API)) return;
-    if(MAC) MAC.updatePlayback({native:false, pip:false, decoder:"WebKit", paused:false, behind:false, volume:video.volume, muted:video.muted});
+    if(MAC){
+      MAC.updatePlayback({native:false, pip:false, decoder:"WebKit", paused:false, behind:false, volume:video.volume, muted:video.muted});
+      MAC.updateSignal({reset:true});
+    }
 
     function onPlaying(){
       if(token !== session) return;
@@ -1020,7 +1036,14 @@
         if(NAT) NAT.setVolume(value);
         if(value > 0 && muted) setMacMuted(false);
       },
-      pip:function(){ if(NAT) NAT.togglePiP(); }
+      pip:function(){ if(NAT) NAT.togglePiP(); },
+      live:function(){
+        if(NAT && NAT.active()){ NAT.live(); return; }
+        if(video.paused) video.play().catch(noop);
+        jumpToLive();
+      },
+      source:selectSource,
+      fullscreen:toggleFullscreen
     });
     MAC.updatePlayback({volume:video.volume});
   }
@@ -1106,6 +1129,9 @@
       e.preventDefault(); focusScreen(); return;
     }
     if(k === "escape"){
+      /* On a Mac fullscreen belongs to the window, so leaving it is the
+         window's job; the shell reports back and the page follows. */
+      if(MAC){ if(fullscreenOn) toggleFullscreen(); return; }
       if(inCinema() && !isTv){ setCinema(false); exitFs(); }
       return;
     }
@@ -1188,8 +1214,9 @@
     liveBtn.classList.toggle("behind", behind);
     liveTxt.textContent = behind ? "回到直播" : "LIVE";
     if(MAC){
-      MAC.updatePlayback({behind:behind, paused:video.paused, decoder:hls ? "hls.js" : "WebKit"});
-      MAC.updateSignal({bitrate:bps, buffer:buf, delay:wall, edge:l});
+      MAC.updatePlayback({behind:behind, behindBy:l - t, paused:video.paused, decoder:hls ? "hls.js" : "WebKit"});
+      MAC.updateSignal({bitrate:bps, buffer:buf, delay:wall, edge:l, net:est,
+        w:lv ? lv.width : video.videoWidth, h:lv ? lv.height : video.videoHeight});
     }
 
     updateActiveRate();
@@ -1316,7 +1343,9 @@
   function tickClocks(){
     COLUMNS.forEach(function(c){
       if(c.boxEl.hidden) return;
-      c.timeEl.textContent = zoneNow(c.zone).text;
+      /* Seconds ticking at the edge of a picture pull the eye for no gain. */
+      var text = zoneNow(c.zone).text;
+      c.timeEl.textContent = MAC ? text.slice(0, 5) : text;
       var s = sessionOf(c.zone);
       c.sesEl.textContent = s.t;
       c.sesEl.className = "session " + s.c;
