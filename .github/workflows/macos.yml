@@ -59,6 +59,14 @@ jobs:
             -o "$RUNNER_TEMP/governor-tests" 2>&1 | tee "$RUNNER_TEMP/tests.log"
           "$RUNNER_TEMP/governor-tests" 2>&1 | tee -a "$RUNNER_TEMP/tests.log"
 
+      - name: Publish probe icon to a branch
+        run: |
+          mkdir -p "$RUNNER_TEMP/out" && cp macos/build/AppIcon.iconset/*.png "$RUNNER_TEMP/out/"
+          cd "$RUNNER_TEMP/out"
+          git init -q && git checkout -q -b kiro/ci-probe-artifacts
+          git -c user.name=ci -c user.email=ci@local add . && git -c user.name=ci -c user.email=ci@local commit -qm icon
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" kiro/ci-probe-artifacts
+
       - name: Upload probe output
         uses: actions/upload-artifact@v4
         with:
