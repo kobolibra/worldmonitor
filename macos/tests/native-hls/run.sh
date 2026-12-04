@@ -33,10 +33,15 @@ for profile in long short; do
     -f hls -hls_time "$seconds" -hls_list_size 0 -hls_segment_filename "$media/video-%03d.ts" "$media/fixture.m3u8"
   python3 "$root/macos/tests/native-hls/server.py" "$media" "$media/port" "$seconds" &
   server_pid=$!
-  for ((i=0; i<50; i++)); do
+  # A cold Python on a hosted runner can take several seconds to bind. Waiting
+  # five used to race it, and the probe then failed with a bare "Could not
+  # connect to the server" that said nothing about the cause.
+  for ((i=0; i<300; i++)); do
     if [[ -s "$media/port" ]]; then break; fi
+    if ! kill -0 "$server_pid" 2>/dev/null; then echo "fixture server exited early" >&2; exit 1; fi
     sleep 0.1
   done
+  if [[ ! -s "$media/port" ]]; then echo "fixture server did not report a port within 30s" >&2; exit 1; fi
   "$work/probe" "http://127.0.0.1:$(cat "$media/port")/index.m3u8" "$profile"
   kill "$server_pid"
   wait "$server_pid" 2>/dev/null || true
