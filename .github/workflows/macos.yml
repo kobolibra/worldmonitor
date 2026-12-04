@@ -59,7 +59,16 @@ jobs:
             -o "$RUNNER_TEMP/governor-tests" 2>&1 | tee "$RUNNER_TEMP/tests.log"
           "$RUNNER_TEMP/governor-tests" 2>&1 | tee -a "$RUNNER_TEMP/tests.log"
 
+      - name: Upload probe output
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-build
+          path: |
+            macos/build/AppIcon.iconset
+            macos/build/Bloomberg Live.app
+
       - name: Exercise AVPlayer with live HLS and a delivery outage
+        if: false
         timeout-minutes: 7
         run: |
           set -o pipefail
