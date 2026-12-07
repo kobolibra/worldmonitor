@@ -23,11 +23,63 @@
   function post(o){ try{ channel.postMessage(JSON.stringify(o)); }catch(e){} }
 
   document.querySelector(".brand h1").textContent = "Bloomberg";
-  el.macSignalSlot.append(el.liveBtn, el.sBtn.closest(".qsel"), el.qBtn.closest(".qsel"));
-  el.macPiP.parentElement.appendChild(el.fsBtn);
+
+  /* ---------- The HUD's two rows ----------
+     The markup is shared with the browser and the television, whose rail is a
+     single row of text. On a Mac the same controls are regrouped here into
+     transport above and time below; see mac.css. */
+  function div(cls){ var d = document.createElement("div"); d.className = cls; return d; }
+  var transport = div("mk-row mk-transport"), start = div("mk-side mk-start"),
+    middle = div("mk-side mk-middle"), end = div("mk-side mk-end"), scrub = div("mk-row mk-scrub");
+  start.append(el.macMute, el.macVolume);
+  middle.append(el.macPlay);
+  end.append(el.macSignal.closest(".qsel"), el.macPiP, el.fsBtn);
+  transport.append(start, middle, end);
+
+  var track = div("mk-track"), trackBar = div("mk-bar"), trackBuf = div("mk-buf"),
+    trackFill = div("mk-fill"), trackKnob = div("mk-knob");
+  trackBar.append(trackBuf, trackFill);
+  track.append(trackBar, trackKnob);
+  track.setAttribute("role", "button");
+  track.setAttribute("aria-label", "直播进度");
+  scrub.append(el.sBtn.closest(".qsel"), el.qBtn.closest(".qsel"), track, el.liveBtn);
+  rail.append(transport, scrub);
+
   var behindBy = document.createElement("span");
   behindBy.className = "behind-by";
   el.liveBtn.appendChild(behindBy);
+
+  /* Glyphs in the platform's own vocabulary: diagonal arrows for full screen
+     rather than four corners, a speaker whose waves follow the level, and the
+     up-and-down chevron of a pop-up button. */
+  el.fsBtn.querySelector("svg").innerHTML =
+    '<g class="fs-enter"><path d="M13.5 4.5h6v6"/><path d="M19.5 4.5 13 11"/><path d="M10.5 19.5h-6v-6"/><path d="M4.5 19.5 11 13"/></g>' +
+    '<g class="fs-exit"><path d="M14 4.5V10h5.5"/><path d="M14 10l5.5-5.5"/><path d="M10 19.5V14H4.5"/><path d="M10 14l-5.5 5.5"/></g>';
+  el.fsBtn.querySelector("svg").setAttribute("stroke-width", "1.7");
+  el.macMute.querySelector("svg").innerHTML =
+    '<path d="M3.5 9.6c0-.6.4-1 1-1h2.7l3.9-3.3c.6-.5 1.5-.1 1.5.7v12c0 .8-.9 1.2-1.5.7l-3.9-3.3H4.5c-.6 0-1-.4-1-1z" fill="currentColor" stroke="none"/>' +
+    '<g class="icon-on"><path class="wave-1" d="M15.3 9.2a4 4 0 0 1 0 5.6"/><path class="wave-2" d="M17.9 6.6a7.6 7.6 0 0 1 0 10.8"/></g>' +
+    '<path class="icon-off" d="m15.5 10 4 4m0-4-4 4"/>';
+  [el.sBtn, el.qBtn].forEach(function(b){
+    var chev = b.querySelector(".q-chev");
+    chev.setAttribute("viewBox", "0 0 10 14");
+    chev.setAttribute("stroke-width", "1.6");
+    chev.innerHTML = '<path d="M2 5.2 5 2.2l3 3M2 8.8l3 3 3-3"/>';
+  });
+
+  /* A menu opens over the button that opened it, kept inside the HUD. */
+  function placeMenu(pop, button){
+    if(pop.hidden) return;
+    var r = rail.getBoundingClientRect(), b = button.getBoundingClientRect();
+    var left = Math.max(6, Math.min(b.left - r.left - 4, r.width - pop.offsetWidth - 6));
+    pop.style.left = Math.round(left) + "px";
+  }
+  [["sMenu", el.sBtn], ["qMenu", el.qBtn]].forEach(function(pair){
+    var pop = document.getElementById(pair[0]);
+    if(!pop) return;
+    new MutationObserver(function(){ placeMenu(pop, pair[1]); })
+      .observe(pop, {attributes:true, attributeFilter:["hidden"]});
+  });
 
   var state = {phase:"connecting", paused:false, muted:false, volume:1,
     behind:false, behindBy:NaN, native:false, pip:false, decoder:"—"};
@@ -70,21 +122,62 @@
     el.macDecoder.textContent = state.decoder;
 
     var ready = state.phase === "playing";
-    var text = ready ? (state.paused ? "已暂停" : state.behind ? "回到直播" : "LIVE")
+    /* The label stays LIVE: it names the broadcast, and the amber colour and
+       the seconds after it say how far the picture is from it. A label that
+       changed to a sentence would also resize the track beside it. */
+    var text = ready ? "LIVE"
       : state.phase === "error" ? "重连中" : state.phase === "buffering" ? "缓冲中" : "连接中";
     el.liveTxt.textContent = text;
-    var showBehind = ready && state.behind && !state.paused && Number.isFinite(state.behindBy);
-    behindBy.textContent = showBehind ? "−" + Math.round(state.behindBy) + "s" : "";
-    el.liveBtn.classList.toggle("pending", !ready || state.paused);
-    el.liveBtn.classList.toggle("behind", ready && state.behind && !state.paused);
+    var showBehind = ready && state.behind && Number.isFinite(state.behindBy) && state.behindBy >= 1;
+    behindBy.textContent = showBehind ? "−" + formatBehind(state.behindBy) : "";
+    el.liveBtn.classList.toggle("pending", !ready);
+    el.liveBtn.classList.toggle("paused", ready && state.paused && !state.behind);
+    el.liveBtn.classList.toggle("behind", ready && state.behind);
     el.liveBtn.disabled = !ready || (!state.paused && !state.behind);
     el.liveBtn.title = state.paused ? "继续播放并回到直播（L）" : state.behind ? "回到直播（L）" : "正在直播";
+    el.macMute.classList.toggle("vol-low", state.volume < .4);
+    drawTrack();
 
     if(state.muted !== was.muted && intended("mute")){
       osd(state.muted ? "muted" : "sound", state.muted ? "已静音" : "声音已开启", state.muted ? null : state.volume);
     }
     reportChrome();
   }
+
+  function formatBehind(s){
+    s = Math.round(s);
+    return s < 60 ? s + "s" : Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
+  }
+
+  /* ---------- The live track ----------
+     Spans the last minute of the broadcast, or more when the target offset
+     needs it. Within the usual distance of the target the picture is live
+     and the track is simply full: drawing every second of drift would make
+     the knob wander while nothing about the picture had changed. */
+  function drawTrack(){
+    var s = lastSignal, ready = state.phase === "playing" || state.phase === "buffering";
+    var pos = 1, ahead = 1;
+    if(ready && state.behind && Number.isFinite(s.edge)){
+      var target = Number.isFinite(s.target) ? s.target : 18;
+      var span = Math.max(60, target + 45);
+      pos = 1 - Math.min(Math.max(0, s.edge - target) / span, .94);
+      ahead = Number.isFinite(s.buffer) ? Math.min(1, pos + s.buffer / span) : pos;
+    }
+    trackFill.style.width = (pos * 100).toFixed(2) + "%";
+    trackBuf.style.width = (ahead * 100).toFixed(2) + "%";
+    trackKnob.style.left = (pos * 100).toFixed(2) + "%";
+    track.classList.toggle("behind", ready && state.behind);
+    track.classList.toggle("waiting", !ready || state.phase === "buffering");
+    var canJump = state.phase === "playing" && (state.behind || state.paused);
+    track.classList.toggle("can-jump", canJump);
+    track.title = canJump ? "回到直播（L）" : state.phase === "playing" ? "正在直播" : "";
+  }
+  track.addEventListener("click", function(e){
+    e.stopPropagation();
+    if(!actions || state.phase !== "playing" || !(state.behind || state.paused)) return;
+    osd("live", "回到直播");
+    actions.live();
+  });
 
   /* ---------- Signal panel ---------- */
   var history = [], HISTORY = 90, lastSignal = {};
@@ -103,6 +196,7 @@
       history = [];
     }
     if(!el.macDetails.hidden) renderSignal();
+    drawTrack();
   }
   function renderSignal(){
     var s = lastSignal;

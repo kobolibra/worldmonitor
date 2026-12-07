@@ -116,20 +116,33 @@ html.shell-mac .clock .session {
 html.shell-mac .clock .session.on { background: var(--mk-open); box-shadow: 0 0 6px rgba(48, 209, 88, .55); }
 html.shell-mac .clock .session.pre { background: var(--mk-behind); }
 
-/* ---------- Bottom capsule ---------- */
+/* ---------- Bottom HUD ----------
+   Two rows, after AVKit's floating controls - the HUD QuickTime Player puts
+   over a picture. The top row is transport: sound on the left, the one
+   primary control in the middle, the window's own actions on the right. The
+   bottom row is time: what is being watched on the left, where in the
+   broadcast the picture sits along the track, and the live state at the end
+   of the track where live actually is.
+
+   600pt wide at most. The window cannot be narrower than 640, so this is the
+   only layout the HUD has; nothing reflows or disappears as the window
+   shrinks. Inner radii are 8, padding is 10, so the outer radius is 18 and
+   the corners are concentric. */
 html.shell-mac body .rail {
   position: fixed;
-  left: 50%; right: auto; bottom: 16px;
+  left: 50%; right: auto; bottom: 18px;
   z-index: 30;
   transform: translateX(-50%);
-  width: min(780px, calc(100% - 24px));
-  height: 52px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center;
-  gap: 8px;
-  padding: 0 10px;
-  border-radius: var(--mk-radius);
+  width: min(600px, calc(100% - 32px));
+  height: auto;
+  display: flex;
+  flex-direction: column;
+  /* The browser rail centres its items; the rows here span the HUD. */
+  align-items: stretch;
+  flex-wrap: nowrap;
+  gap: 0;
+  padding: 3px 14px 9px;
+  border-radius: 18px;
   background: var(--mk-hud-web);
   -webkit-backdrop-filter: blur(30px) saturate(170%);
   backdrop-filter: blur(30px) saturate(170%);
@@ -137,12 +150,12 @@ html.shell-mac body .rail {
     inset 0 0 0 .5px var(--mk-hair),
     inset 0 .5px 0 rgba(255, 255, 255, .10),
     0 0 0 .5px rgba(0, 0, 0, .5),
-    0 12px 32px rgba(0, 0, 0, .32);
+    0 14px 36px rgba(0, 0, 0, .34);
   color: var(--mk-ink);
   font: 500 12px/1 var(--mk-font);
   letter-spacing: 0;
-  /* Opacity only. The native glass under the capsule fades in place, and a
-     capsule sliding over a glass that does not slide reads as a glitch. */
+  /* Opacity only. The native glass under the HUD fades in place, and a HUD
+     sliding over a glass that does not slide reads as a glitch. */
   transition: opacity .32s var(--mk-ease);
 }
 html.shell-mac.native body .rail {
@@ -151,35 +164,27 @@ html.shell-mac.native body .rail {
   backdrop-filter: none;
 }
 html.shell-mac body.idle .bar,
-html.shell-mac body.idle .rail {
-  opacity: 0;
-  transform: none;
-  pointer-events: none;
-}
+html.shell-mac body.idle .rail { opacity: 0; pointer-events: none; }
+html.shell-mac body.idle .bar { transform: none; }
 html.shell-mac body.idle .rail { transform: translateX(-50%); }
+/* Everything the browser rail shows that the HUD does not. */
+html.shell-mac .rail > :not(.mk-row) { display: none !important; }
 
-html.shell-mac .rail > .sep-dot,
-html.shell-mac .rail > .keys,
-html.shell-mac .rail > #statRate,
-html.shell-mac .rail > #statBuf,
-html.shell-mac .rail > #statLat,
-html.shell-mac .rail > .spacer { display: none; }
-
-html.shell-mac .mac-playback,
-html.shell-mac .mac-signal,
-html.shell-mac .mac-actions { display: flex; align-items: center; min-width: 0; }
-html.shell-mac .mac-playback { gap: 2px; justify-self: start; }
-html.shell-mac .mac-signal { gap: 2px; justify-self: center; }
-html.shell-mac .mac-actions { gap: 2px; justify-self: end; }
-html.shell-mac .mac-signal > .qsel { position: relative; padding-left: 3px; margin-left: 1px; }
-html.shell-mac .mac-signal > .qsel::before {
-  content: "";
-  position: absolute; left: 0; top: 50%;
-  width: 1px; height: 14px; margin-top: -7px;
-  background: var(--mk-hair);
+html.shell-mac .mk-row { display: flex; align-items: center; min-width: 0; }
+html.shell-mac .mk-transport {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  height: 44px;
 }
+html.shell-mac .mk-side { display: flex; align-items: center; gap: 2px; min-width: 0; }
+html.shell-mac .mk-start { justify-self: start; margin-left: -8px; }
+html.shell-mac .mk-end { justify-self: end; margin-right: -8px; }
+html.shell-mac .mk-scrub { height: 24px; gap: 4px; }
+html.shell-mac .mk-scrub > .qsel:first-child { margin-left: -8px; }
+/* Menus are placed against the HUD, not against their buttons. */
+html.shell-mac .rail .qsel { position: static; display: inline-flex; }
 
-/* Icon buttons. */
+/* ---------- Buttons ---------- */
 html.shell-mac :is(.mac-icon, #fsBtn) {
   display: inline-grid;
   place-items: center;
@@ -190,150 +195,206 @@ html.shell-mac :is(.mac-icon, #fsBtn) {
   background: transparent;
   color: var(--mk-ink);
   cursor: default;
-  transition: background-color .14s ease, transform .12s ease, opacity .14s ease, color .14s ease;
+  transition: background-color .14s ease, transform .12s ease, opacity .14s ease;
 }
 html.shell-mac .mac-hide#fsBtn { display: inline-grid !important; }
 html.shell-mac #fsTxt { display: none; }
-html.shell-mac :is(.mac-icon, #fsBtn) svg { width: 17px; height: 17px; display: block; opacity: 1; }
+html.shell-mac :is(.mac-icon, #fsBtn) svg { width: 18px; height: 18px; display: block; opacity: 1; }
 /* :is() takes the specificity of its strongest argument, the ID, so every
-   modifier of the rule above has to be written with an ID or an :is() too. */
-html.shell-mac #macPlay { width: 36px; height: 36px; }
-html.shell-mac #macPlay svg { width: 20px; height: 20px; }
+   modifier of the rule above is written with an ID or an :is() too. */
+html.shell-mac #macPlay { width: 42px; height: 42px; border-radius: 21px; }
+html.shell-mac #macPlay svg { width: 26px; height: 26px; }
 html.shell-mac :is(.mac-icon, #fsBtn):hover:not(:disabled) { background: var(--mk-hover); }
-html.shell-mac :is(.mac-icon, #fsBtn):active:not(:disabled) { background: var(--mk-press); transform: scale(.94); }
-html.shell-mac :is(.mac-icon, #fsBtn):disabled { opacity: .32; }
+html.shell-mac :is(.mac-icon, #fsBtn):active:not(:disabled) { background: var(--mk-press); transform: scale(.92); }
+html.shell-mac :is(.mac-icon, #fsBtn):disabled { opacity: .3; }
 html.shell-mac :is(.mac-icon, #fsBtn)[aria-pressed="true"],
 html.shell-mac :is(.mac-icon, #fsBtn)[aria-expanded="true"] { background: var(--mk-press); }
 html.shell-mac .mac-icon .icon-off,
 html.shell-mac .mac-icon.is-off .icon-on { display: none; }
 html.shell-mac .mac-icon.is-off .icon-off { display: block; }
+/* The speaker shows the level, not only whether there is sound. */
+html.shell-mac #macMute.vol-low .wave-2 { display: none; }
 html.shell-mac #fsBtn .fs-exit { display: none; }
 html.shell-mac.mac-fs #fsBtn .fs-enter { display: none; }
 html.shell-mac.mac-fs #fsBtn .fs-exit { display: block; }
 
-/* Volume. */
+/* ---------- Volume ---------- */
 html.shell-mac .mac-volume {
   --level: 100%;
-  width: 76px; height: 24px;
-  margin: 0 6px 0 2px;
+  width: 78px; height: 24px;
+  margin: 0 0 0 4px;
   -webkit-appearance: none;
   appearance: none;
   background: transparent;
   cursor: default;
 }
 html.shell-mac .mac-volume::-webkit-slider-runnable-track {
-  height: 3px;
-  border-radius: 3px;
-  background: linear-gradient(to right, rgba(255, 255, 255, .92) 0 var(--level), rgba(255, 255, 255, .22) var(--level) 100%);
-  transition: height .12s ease;
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, rgba(255, 255, 255, .92) 0 var(--level), rgba(255, 255, 255, .2) var(--level) 100%);
 }
 html.shell-mac .mac-volume::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
   width: 12px; height: 12px;
-  margin-top: -4.5px;
+  margin-top: -4px;
   border-radius: 50%;
   background: #fff;
   box-shadow: 0 0 0 .5px rgba(0, 0, 0, .25), 0 1px 3px rgba(0, 0, 0, .45);
-  transition: transform .12s ease;
+  transform: scale(.84);
+  transition: transform .14s var(--mk-ease);
 }
 html.shell-mac .mac-volume:hover::-webkit-slider-thumb,
-html.shell-mac .mac-volume:active::-webkit-slider-thumb { transform: scale(1.12); }
+html.shell-mac .mac-volume:active::-webkit-slider-thumb { transform: none; }
 html.shell-mac .mac-volume.is-muted::-webkit-slider-runnable-track {
-  background: linear-gradient(to right, rgba(255, 255, 255, .38) 0 var(--level), rgba(255, 255, 255, .16) var(--level) 100%);
+  background: linear-gradient(to right, rgba(255, 255, 255, .36) 0 var(--level), rgba(255, 255, 255, .14) var(--level) 100%);
 }
 
-/* The live indicator. One colour carries meaning in this chrome, and it is
-   this one: red when the picture is the broadcast, amber when it has fallen
-   behind and a click will bring it back. */
+/* ---------- Source and quality ----------
+   Pop-up buttons in the platform's own shape: text, then the up-and-down
+   chevron that marks a control which opens a menu over itself. */
+html.shell-mac .rail .q-btn {
+  height: 22px;
+  min-height: 0;
+  gap: 5px;
+  margin: 0;
+  padding: 0 6px 0 8px;
+  border: 0; border-radius: 6px;
+  background: transparent;
+  color: var(--mk-ink);
+  font: 600 11.5px/1 var(--mk-font);
+  letter-spacing: .02em;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+  transition: background-color .14s ease;
+}
+html.shell-mac .rail .q-btn:hover:not(:disabled) { background: var(--mk-hover); border-color: transparent; color: var(--mk-ink); }
+html.shell-mac .rail .q-btn[aria-expanded="true"] { background: var(--mk-press); border-color: transparent; }
+html.shell-mac .rail .q-btn .q-thin,
+html.shell-mac #sBtn .q-mode { display: none; }
+html.shell-mac .rail .q-btn .q-chev { width: 7px; height: 10px; color: var(--mk-ink-3); opacity: 1; transform: none; }
+html.shell-mac .rail .q-btn[aria-expanded="true"] .q-chev { transform: none; color: var(--mk-ink-2); }
+html.shell-mac #qBtn { font-weight: 500; color: var(--mk-ink-2); }
+html.shell-mac #qBtn .q-mode { display: none; }
+html.shell-mac #qBtn.is-auto .q-mode { display: inline; color: var(--mk-ink-3); }
+html.shell-mac #qBtn.fallen .q-mode { display: inline; color: var(--mk-behind); }
+html.shell-mac #qBtn.fallen #qRes { display: none; }
+/* No picture yet, nothing to choose between: the control is absent rather
+   than a grey dash. */
+html.shell-mac #qBtn:disabled { display: none; }
+
+/* ---------- The live track ----------
+   Not a scrubber - a live feed has no recording to scrub. It is the last
+   minute or so of the broadcast, with live at the right-hand end. While the
+   picture is live the track is full and carries no knob. When the picture
+   falls behind, the knob appears at the point being shown and the lighter
+   band ahead of it is what has already been fetched. A click anywhere on it
+   goes back to live. */
+html.shell-mac .mk-track {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 80px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  margin: 0 6px;
+  cursor: default;
+}
+html.shell-mac .mk-bar {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, .18);
+  transition: height .16s var(--mk-ease);
+}
+html.shell-mac .mk-track.can-jump:hover .mk-bar { height: 6px; border-radius: 3px; }
+html.shell-mac .mk-buf,
+html.shell-mac .mk-fill {
+  position: absolute;
+  left: 0; top: 0; bottom: 0;
+  width: 100%;
+  border-radius: inherit;
+  transition: width .6s linear, opacity .2s ease;
+}
+html.shell-mac .mk-buf { background: rgba(255, 255, 255, .3); }
+html.shell-mac .mk-fill { background: rgba(255, 255, 255, .92); }
+html.shell-mac .mk-knob {
+  position: absolute;
+  top: 50%; left: 100%;
+  width: 12px; height: 12px;
+  margin: -6px 0 0 -6px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 0 0 .5px rgba(0, 0, 0, .25), 0 1px 3px rgba(0, 0, 0, .5);
+  opacity: 0;
+  transform: scale(.4);
+  transition: left .6s linear, opacity .18s ease, transform .18s var(--mk-ease);
+}
+html.shell-mac .mk-track.behind .mk-knob { opacity: 1; transform: scale(.84); }
+html.shell-mac .mk-track.behind.can-jump:hover .mk-knob { transform: none; }
+html.shell-mac .mk-track.waiting .mk-fill { opacity: .45; }
+html.shell-mac .mk-track.waiting .mk-buf { opacity: 0; }
+
+/* ---------- Live state ----------
+   The one colour in the HUD. Red is the broadcast, amber is behind it. */
 html.shell-mac .live {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 28px;
-  margin: 0 2px 0 0;
-  padding: 0 10px 0 9px;
-  border: 0; border-radius: 8px;
+  justify-content: flex-end;
+  gap: 6px;
+  height: 22px;
+  min-width: 0;
+  margin: 0 -8px 0 0;
+  padding: 0 8px 0 7px;
+  border: 0; border-radius: 6px;
   background: transparent;
   color: var(--mk-ink);
-  font: 700 11px/1 var(--mk-font);
+  font: 700 10.5px/1 var(--mk-font);
   letter-spacing: .07em;
   white-space: nowrap;
   cursor: default;
   transition: background-color .14s ease, color .14s ease;
 }
 html.shell-mac .live .dot {
-  width: 7px; height: 7px;
+  flex: none;
+  width: 6px; height: 6px;
   background: var(--mk-live);
   box-shadow: 0 0 0 0 rgba(255, 69, 58, .55);
   animation: mkLive 2.4s ease-out infinite;
 }
 @keyframes mkLive {
   0% { box-shadow: 0 0 0 0 rgba(255, 69, 58, .5); }
-  70%, 100% { box-shadow: 0 0 0 6px rgba(255, 69, 58, 0); }
+  70%, 100% { box-shadow: 0 0 0 5px rgba(255, 69, 58, 0); }
 }
-html.shell-mac .live.pending { color: var(--mk-ink-2); letter-spacing: .02em; font-weight: 600; }
-html.shell-mac .live.pending .dot { background: rgba(255, 255, 255, .4); animation: none; }
-html.shell-mac .live.behind { color: var(--mk-behind); letter-spacing: .01em; font-weight: 600; }
+html.shell-mac .live.pending { color: var(--mk-ink-2); font-weight: 500; letter-spacing: .02em; }
+html.shell-mac .live.pending .dot,
+html.shell-mac .live.paused .dot { background: rgba(255, 255, 255, .42); animation: none; }
+html.shell-mac .live.paused { color: var(--mk-ink-2); }
+html.shell-mac .live.behind { color: var(--mk-behind); }
 html.shell-mac .live.behind .dot { background: var(--mk-behind); animation: none; }
-html.shell-mac .live .behind-by { font-weight: 500; opacity: .78; margin-left: 2px; font-variant-numeric: tabular-nums; }
+html.shell-mac .live .behind-by {
+  font-weight: 500;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+html.shell-mac .live .behind-by:empty { display: none; }
 html.shell-mac .live:enabled:hover { background: var(--mk-hover); }
 html.shell-mac .live:enabled:active { background: var(--mk-press); }
 
-/* Source and quality pickers. */
-html.shell-mac .rail .q-btn {
-  height: 28px;
-  min-height: 0;
-  gap: 6px;
-  margin: 0;
-  padding: 0 7px 0 9px;
-  border: 0; border-radius: 8px;
-  background: transparent;
-  color: var(--mk-ink);
-  font: 500 12px/1 var(--mk-font);
-  letter-spacing: .01em;
-  cursor: default;
-}
-html.shell-mac .rail .q-btn:hover:not(:disabled) { background: var(--mk-hover); border-color: transparent; color: var(--mk-ink); }
-html.shell-mac .rail .q-btn[aria-expanded="true"] { background: var(--mk-press); border-color: transparent; }
-html.shell-mac .rail .q-btn:disabled { color: var(--mk-ink-3); }
-html.shell-mac .rail .q-btn .q-thin,
-html.shell-mac #sBtn .q-mode { display: none; }
-html.shell-mac .rail .q-btn .q-chev { width: 8px; height: 8px; color: var(--mk-ink-3); opacity: 1; transform: rotate(180deg); }
-html.shell-mac .rail .q-btn[aria-expanded="true"] .q-chev { transform: none; }
-html.shell-mac .rail .q-btn:disabled .q-chev { opacity: 0; }
-/* The quality button names the picture on screen. An automatic pick carries a
-   small tag; a pinned rung that could not hold shows the lock and the rung it
-   fell to instead. */
-html.shell-mac #qBtn .q-mode { display: none; }
-html.shell-mac #qBtn.is-auto #qRes::before {
-  content: "自动";
-  display: inline-block;
-  margin-right: 6px;
-  padding: 2px 4px;
-  border-radius: 4px;
-  box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .32);
-  color: var(--mk-ink-2);
-  font-size: 9.5px;
-  font-weight: 600;
-  letter-spacing: .02em;
-  vertical-align: 1px;
-}
-html.shell-mac #qBtn.fallen .q-mode { display: inline; color: var(--mk-behind); }
-html.shell-mac #qBtn.fallen #qRes { display: none; }
-
 /* ---------- Menus ---------- */
 @keyframes mkPop {
-  from { opacity: 0; transform: translate(-50%, 4px) scale(.985); }
-  to { opacity: 1; transform: translate(-50%, 0); }
+  from { opacity: 0; transform: translateY(4px) scale(.985); }
+  to { opacity: 1; transform: none; }
 }
 @keyframes mkPopEnd {
   from { opacity: 0; transform: translateY(4px) scale(.985); }
   to { opacity: 1; transform: none; }
 }
 html.shell-mac .rail .q-pop {
-  left: 50%;
-  bottom: calc(100% + 18px);
+  /* Set by mac.js to sit under the button that opened it. */
+  left: 8px;
+  bottom: calc(100% + 10px);
   width: 248px;
   padding: 5px;
   border: 0;
@@ -345,7 +406,7 @@ html.shell-mac .rail .q-pop {
     inset 0 0 0 .5px rgba(255, 255, 255, .13),
     0 0 0 .5px rgba(0, 0, 0, .7),
     0 18px 44px rgba(0, 0, 0, .5);
-  transform-origin: bottom center;
+  transform-origin: bottom left;
   animation: mkPop .16s var(--mk-ease) both;
 }
 html.shell-mac .rail #sMenu { width: 264px; }
@@ -418,7 +479,7 @@ html.shell-mac .rail .q-foot {
 /* ---------- Signal details ---------- */
 html.shell-mac .rail .q-pop.mac-details {
   left: auto;
-  right: -4px;
+  right: 8px;
   width: 268px;
   padding: 14px 14px 12px;
   transform-origin: bottom right;
@@ -597,20 +658,16 @@ html.shell-mac .mac-float-note button:hover { background: rgba(255, 255, 255, .1
 html.shell-mac :focus-visible { outline: 2px solid rgba(255, 255, 255, .75); outline-offset: 1px; border-radius: 8px; }
 html.shell-mac .q-item:focus-visible { outline: 0; }
 
-/* ---------- Narrow windows ---------- */
+/* ---------- Narrow windows ----------
+   Only the title bar reflows. The HUD is sized for the narrowest window. */
 @media (max-width: 900px) {
   html.shell-mac .brand .sep,
   html.shell-mac .brand .sub { display: none; }
   html.shell-mac .clocks { gap: 14px; }
 }
-@media (max-width: 760px) {
-  html.shell-mac .mac-volume { width: 56px; }
-  html.shell-mac body .rail { padding: 0 6px; gap: 4px; }
-}
 @media (max-width: 680px) {
   html.shell-mac body .bar { padding-right: 14px; }
-  html.shell-mac #qBtn.is-auto #qRes::before { display: none; }
-  html.shell-mac .live .behind-by { display: none; }
+  html.shell-mac .mac-volume { width: 64px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
