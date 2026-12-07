@@ -1215,7 +1215,7 @@
     liveTxt.textContent = behind ? "回到直播" : "LIVE";
     if(MAC){
       MAC.updatePlayback({behind:behind, behindBy:l - t, paused:video.paused, decoder:hls ? "hls.js" : "WebKit"});
-      MAC.updateSignal({bitrate:bps, buffer:buf, delay:wall, edge:l, net:est,
+      MAC.updateSignal({bitrate:bps, buffer:buf, delay:wall, edge:l, net:est, target:t,
         w:lv ? lv.width : video.videoWidth, h:lv ? lv.height : video.videoHeight});
     }
 

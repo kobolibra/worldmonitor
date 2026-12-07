@@ -250,7 +250,7 @@
     if(window.__bbgMacChrome){
       window.__bbgMacChrome.updatePlayback({behind:behind, behindBy:edge-target});
       window.__bbgMacChrome.updateSignal({bitrate:d.bps, buffer:buf, delay:d.true?latency:NaN, edge:edge,
-        edgeKind:d.edgeKind||"seekable", net:d.net, w:d.w, h:d.h});
+        edgeKind:d.edgeKind||"seekable", net:d.net, w:d.w, h:d.h, target:target});
     }
   }
 
