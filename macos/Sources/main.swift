@@ -399,11 +399,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 		// The page measures from the top left, AppKit from the bottom left. A
 		// nil positioning item puts the menu's top left corner at the point, so
 		// adding the menu's own height lifts it clear of the button.
-		let buttonTop = host.bounds.height - y
+		let buttonLeft = CGFloat(x), buttonWidth = CGFloat(width)
+		let buttonTop: CGFloat = host.bounds.height - CGFloat(y)
 		let size = menu.size
-		let left = (o["align"] as? String) == "right"
-			? x + width - size.width + 6
-			: x - 10
+		let left: CGFloat = (o["align"] as? String) == "right"
+			? buttonLeft + buttonWidth - size.width + 6
+			: buttonLeft - 10
 		let point = NSPoint(x: max(4, min(left, host.bounds.width - size.width - 4)),
 							y: buttonTop + 6 + size.height)
 		menu.popUp(positioning: nil, at: point, in: host)
