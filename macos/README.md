@@ -37,7 +37,7 @@ lines of unreviewable generated XML than the app itself.
 | White flash on launch | Dark window background plus `underPageBackgroundColor`. |
 | Window forgets its size | `setFrameUsingName` then `setFrameAutosaveName`, centring only when there is nothing to restore. |
 | Picture boxed in by chrome | The window is held to the feed's aspect ratio and the page's bars float over the picture, fading after a few idle seconds together with the traffic lights. Zoom keeps the shape too. |
-| Web menus on a Mac | The page reports its source and quality entries and where its button is; the shell pops a real `NSMenu` upwards from it, with checkmarks, right-aligned details and ⌘1–⌘5. The page learns it may ask through `window.__bbgShellVersion`, injected at document start. |
+| Web menus on a Mac | The page reports its source and quality entries and where its button is; the shell pops a real `NSMenu` upwards from it, in two titled sections, with checkmarks, right-aligned details and ⌘1–⌘5, aligned to the button's nearer edge. The page learns what it may ask for through `window.__bbgShellVersion` (3), injected at document start. |
 | WebKit's right-click menu | Replaced with the window's own: play, mute, back to live, source, picture in picture, keep on top, full screen, signal details. The Dock icon gets play/pause and the sources. |
 | Window cannot be dragged | WKWebView swallows every mouse down. The top 52 pt strip moves the window and honours the title bar double-click setting. |
 | Media keys go to Music | `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter`, so the play key, AirPods and Control Center control this channel. |
@@ -57,7 +57,7 @@ lines of unreviewable generated XML than the app itself.
 | F, ⌃⌘F | Full screen |
 | P, ⌥⌘P | Picture in picture |
 | ⌥⌘T | Keep the window above others |
-| S | Source menu |
+| S | Source and quality menu |
 
 ## Gatekeeper
 
