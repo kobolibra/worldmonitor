@@ -1,9 +1,9 @@
 /* Bloomberg Live for macOS - controls shared by the native and WebKit decoders.
 
-   Owns the chrome described in mac.css: the three lines of controls over the
-   bottom of the picture, the signal panel, the on-screen display, keyboard
+   Owns the chrome described in mac.css: the line of controls over the bottom
+   of the picture, the signal panel, the on-screen display, keyboard
    additions, and the bridge to the shell - which draws the source and quality
-   menus natively when it can, and fades the window buttons with the chrome. */
+   menu natively when it can, and fades the window buttons with the chrome. */
 (function(){
   "use strict";
   if(window.__bbgShell !== "mac") return;
@@ -21,31 +21,31 @@
   var channel = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.bbgPlayer;
   function post(o){ try{ channel.postMessage(JSON.stringify(o)); }catch(e){} }
 
-  /* ---------- Three lines ----------
+  /* ---------- One line ----------
      The markup is shared with the browser and the television, whose rail is a
-     single row of text. On a Mac the same controls are regrouped here: what is
-     on, where in the broadcast, and what can be done about it. */
+     single row of text. On a Mac the same controls are regrouped: what the
+     picture is doing on the left, what is being watched and where on the
+     right. See mac.css for why there is nothing else. */
   function div(cls){ var d = document.createElement("div"); d.className = cls; return d; }
-  var meta = div("mk-row mk-meta"), scrub = div("mk-row mk-scrub"),
-    transport = div("mk-row mk-transport"), start = div("mk-side mk-start"), end = div("mk-side mk-end");
+  var row = div("mk-row"), start = div("mk-side mk-start"), end = div("mk-side mk-end");
 
-  var title = document.createElement("h2");
-  title.className = "mk-title";
-  title.textContent = "Bloomberg Television";
-  meta.append(title, el.sBtn.closest(".qsel"), el.qBtn.closest(".qsel"));
+  /* What is being watched, as one pop-up button: ASIA · 1080p. */
+  var picker = document.createElement("button");
+  picker.type = "button";
+  picker.className = "mk-picker";
+  picker.setAttribute("aria-haspopup", "menu");
+  picker.setAttribute("aria-expanded", "false");
+  picker.title = "信号源与画质（S）";
+  picker.innerHTML = '<span class="mk-s"></span><span class="mk-dot">·</span><span class="mk-q"></span>' +
+    '<svg viewBox="0 0 10 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5.2 5 2.2l3 3M2 8.8l3 3 3-3"/></svg>';
+  var pickerSource = picker.querySelector(".mk-s"), pickerQuality = picker.querySelector(".mk-q");
 
-  var track = div("mk-track"), trackBar = div("mk-bar"), trackBuf = div("mk-buf"),
-    trackFill = div("mk-fill"), trackKnob = div("mk-knob");
-  trackBar.append(trackBuf, trackFill);
-  track.append(trackBar, trackKnob);
-  track.setAttribute("role", "button");
-  track.setAttribute("aria-label", "直播进度");
-  scrub.append(track, el.liveBtn);
-
-  start.append(el.macPlay, el.macMute, el.macVolume);
-  end.append(el.macSignal.closest(".qsel"), el.macPiP, el.fsBtn);
-  transport.append(start, end);
-  rail.append(meta, scrub, transport);
+  [el.sBtn, el.qBtn].forEach(function(b){ b.closest(".qsel").classList.add("mk-pair"); });
+  start.append(el.macPlay, el.macMute, el.macVolume, el.liveBtn);
+  end.append(picker, el.sBtn.closest(".qsel"), el.qBtn.closest(".qsel"),
+    el.macSignal.closest(".qsel"), el.macPiP, el.fsBtn);
+  row.append(start, end);
+  rail.append(row);
 
   var behindBy = document.createElement("span");
   behindBy.className = "behind-by";
@@ -87,17 +87,29 @@
   }
 
   /* ---------- Menus ----------
-     A current shell draws the source and quality menus itself: real menus,
+     A current shell draws the source and quality menu itself: a real menu,
      with the system's vibrancy, type, keyboard handling and checkmarks. This
-     page only describes them. An older shell gets the page's own menus,
-     placed over the button that opened them. */
-  function nativeMenus(){ return (window.__bbgShellVersion || 0) >= 2; }
+     page only describes it. Shell 3 takes both lists as one menu in two
+     sections behind the single picker; shell 2 takes them one at a time
+     behind two buttons; anything older gets the page's own menus, placed
+     over the button that opened them. */
+  var shellVersion = window.__bbgShellVersion || 0;
+  function nativeMenus(){ return shellVersion >= 2; }
+  var combined = shellVersion >= 3;
+  root.classList.toggle("mk-combined", combined);
+
   function placeMenu(pop, button){
     if(pop.hidden) return;
-    var r = rail.getBoundingClientRect(), b = button.getBoundingClientRect();
-    var left = button === el.macSignal
-      ? null : Math.max(6, Math.min(b.left - r.left - 6, r.width - pop.offsetWidth - 6));
-    if(left !== null) pop.style.left = Math.round(left) + "px";
+    var r = rail.getBoundingClientRect(), line = row.getBoundingClientRect();
+    if(pop === el.macDetails){
+      // Its button is not on the picture; the panel stands over the right end.
+      pop.style.left = "auto";
+      pop.style.bottom = Math.round(r.bottom - line.top + 6) + "px";
+      return;
+    }
+    var b = button.getBoundingClientRect();
+    var left = Math.max(6, Math.min(b.right - r.left - pop.offsetWidth + 6, r.width - pop.offsetWidth - 6));
+    pop.style.left = Math.round(left) + "px";
     pop.style.bottom = Math.round(r.bottom - b.top + 8) + "px";
   }
   [["sMenu", el.sBtn], ["qMenu", el.qBtn], ["macDetails", el.macSignal]].forEach(function(pair){
@@ -106,11 +118,11 @@
     new MutationObserver(function(){ placeMenu(pop, pair[1]); })
       .observe(pop, {attributes:true, attributeFilter:["hidden"]});
   });
-  var menuHold = false;
-  function showNativeMenu(kind){
-    var button = kind === "source" ? el.sBtn : el.qBtn;
-    if(button.disabled) return;
-    var items = [].map.call(document.querySelectorAll(kind === "source" ? "#sList .q-item" : "#qList .q-item"),
+
+  /* The page's own lists are the single source of truth for both menus. */
+  function menuItems(kind){
+    if(kind === "quality" && el.qBtn.disabled) return [];
+    return [].map.call(document.querySelectorAll(kind === "source" ? "#sList .q-item" : "#qList .q-item"),
       function(item, i){
         var name = item.querySelector(".q-lbl"), detail = item.querySelector(".q-rate");
         return {
@@ -121,12 +133,35 @@
           key: kind === "source" && i < 9 ? String(i + 1) : ""
         };
       });
-    if(!items.length) return;
+  }
+  var menuHold = false, menuButton = null;
+  function postMenu(button, message){
     var b = button.getBoundingClientRect();
     menuHold = true;
+    menuButton = button;
     button.setAttribute("aria-expanded", "true");
-    post({a:"menu", kind:kind, x:b.left, y:b.top, w:b.width, h:b.height, items:items});
+    message.a = "menu";
+    message.x = b.left; message.y = b.top; message.w = b.width; message.h = b.height;
+    // The button is at the right-hand end, so the menu grows leftwards from it.
+    message.align = b.left + b.width / 2 > innerWidth / 2 ? "right" : "left";
+    post(message);
   }
+  function showNativeMenu(kind){
+    var button = kind === "source" ? el.sBtn : el.qBtn;
+    var items = menuItems(kind);
+    if(button.disabled || !items.length) return;
+    postMenu(button, {kind:kind, items:items});
+  }
+  function showPickerMenu(){
+    var sections = [{kind:"source", title:"信号源", items:menuItems("source")},
+      {kind:"quality", title:"画质", items:menuItems("quality")}].filter(function(x){ return x.items.length; });
+    if(!sections.length) return;
+    postMenu(picker, {sections:sections});
+  }
+  picker.addEventListener("click", function(e){
+    e.stopPropagation();
+    showPickerMenu();
+  });
   document.addEventListener("click", function(e){
     if(!nativeMenus()) return;
     var button = e.target.closest && e.target.closest("#sBtn, #qBtn");
@@ -135,6 +170,26 @@
     e.stopPropagation();
     showNativeMenu(button === el.sBtn ? "source" : "quality");
   }, true);
+
+  /* The picker reads ASIA · 1080p: the feed, then the picture on screen. An
+     automatic choice needs no word of its own - the menu says it - but a
+     pinned rung that could not hold shows the arrow app.js gives it. */
+  function syncPicker(){
+    pickerSource.textContent = el.sBtn.querySelector("#sName").textContent;
+    var q = "";
+    if(!el.qBtn.disabled){
+      q = el.qBtn.classList.contains("fallen") ? el.qMode.textContent : el.qRes.textContent;
+      if(q === "—") q = "";
+    }
+    pickerQuality.textContent = q;
+    picker.setAttribute("aria-label", "信号源 " + pickerSource.textContent + (q ? "，画质 " + q : ""));
+  }
+  [el.sBtn, el.qMode, el.qRes].forEach(function(node){
+    new MutationObserver(syncPicker).observe(node, {childList:true, characterData:true, subtree:true});
+  });
+  new MutationObserver(syncPicker).observe(el.qBtn, {attributes:true, attributeFilter:["disabled", "class"]});
+  syncPicker();
+
   function pick(arg){
     var at = String(arg || "").indexOf(":");
     if(at < 0) return;
@@ -188,22 +243,21 @@
     el.macDecoder.textContent = state.decoder;
 
     var ready = state.phase === "playing";
-    /* The label stays LIVE: it names the broadcast, and the amber colour and
-       the seconds after it say how far the picture is from it. A label that
-       changed to a sentence would also resize the track beside it. */
-    var text = ready ? "LIVE"
+    /* LIVE while the picture is the broadcast. Behind it, the badge becomes
+       the way back, with the distance beside it - the only state in which
+       there is anything to do here, so the only one in which it is a button. */
+    var text = ready ? (state.behind ? "回到直播" : "LIVE")
       : state.phase === "error" ? "重连中" : state.phase === "buffering" ? "缓冲中" : "连接中";
     el.liveTxt.textContent = text;
     var showBehind = ready && state.behind && Number.isFinite(state.behindBy) && state.behindBy >= 1;
     behindBy.textContent = showBehind ? "−" + formatBehind(state.behindBy) : "";
-    track.setAttribute("aria-valuetext", showBehind ? "落后直播 " + Math.round(state.behindBy) + " 秒" : "直播");
     el.liveBtn.classList.toggle("pending", !ready);
     el.liveBtn.classList.toggle("paused", ready && state.paused && !state.behind);
     el.liveBtn.classList.toggle("behind", ready && state.behind);
-    el.liveBtn.disabled = !ready || (!state.paused && !state.behind);
-    el.liveBtn.title = state.paused ? "继续播放并回到直播（L）" : state.behind ? "回到直播（L）" : "正在直播";
+    el.liveBtn.disabled = !ready || !state.behind;
+    el.liveBtn.title = state.behind ? "落后直播 " + Math.round(state.behindBy || 0) + " 秒，点按回到直播（L）"
+      : state.paused ? "继续播放（空格）" : ready ? "正在直播" : "";
     el.macMute.classList.toggle("vol-low", state.volume < .4);
-    drawTrack();
 
     if(state.muted !== was.muted && intended("mute")){
       osd(state.muted ? "muted" : "sound", state.muted ? "已静音" : "声音已开启", state.muted ? null : state.volume);
@@ -216,36 +270,6 @@
     s = Math.round(s);
     return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
   }
-
-  /* ---------- The live track ----------
-     Spans the last minute of the broadcast, or more when the target offset
-     needs it. Within the usual distance of the target the picture is live
-     and the track is simply full: drawing every second of drift would make
-     the knob wander while nothing about the picture had changed. */
-  function drawTrack(){
-    var s = lastSignal, ready = state.phase === "playing" || state.phase === "buffering";
-    var pos = 1, ahead = 1;
-    if(ready && state.behind && Number.isFinite(s.edge)){
-      var target = Number.isFinite(s.target) ? s.target : 18;
-      var span = Math.max(60, target + 45);
-      pos = 1 - Math.min(Math.max(0, s.edge - target) / span, .94);
-      ahead = Number.isFinite(s.buffer) ? Math.min(1, pos + s.buffer / span) : pos;
-    }
-    trackFill.style.width = (pos * 100).toFixed(2) + "%";
-    trackBuf.style.width = (ahead * 100).toFixed(2) + "%";
-    trackKnob.style.left = (pos * 100).toFixed(2) + "%";
-    track.classList.toggle("behind", ready && state.behind);
-    track.classList.toggle("waiting", !ready || state.phase === "buffering");
-    var canJump = state.phase === "playing" && (state.behind || state.paused);
-    track.classList.toggle("can-jump", canJump);
-    track.title = canJump ? "回到直播（L）" : state.phase === "playing" ? "正在直播" : "";
-  }
-  track.addEventListener("click", function(e){
-    e.stopPropagation();
-    if(!actions || state.phase !== "playing" || !(state.behind || state.paused)) return;
-    osd("live", "回到直播");
-    actions.live();
-  });
 
   /* ---------- Signal panel ---------- */
   var history = [], HISTORY = 90, lastSignal = {};
@@ -264,7 +288,6 @@
       history = [];
     }
     if(!el.macDetails.hidden) renderSignal();
-    drawTrack();
   }
   function renderSignal(){
     var s = lastSignal;
@@ -419,7 +442,7 @@
       e.preventDefault();
       e.stopPropagation();
       wakeChrome();
-      showNativeMenu("source");
+      if(combined) showPickerMenu(); else showNativeMenu("source");
       return;
     }
     if(k === "arrowup" || k === "arrowdown"){
@@ -458,8 +481,8 @@
       case "hold":
         menuHold = !!arg;
         if(!menuHold){
-          el.sBtn.setAttribute("aria-expanded", "false");
-          el.qBtn.setAttribute("aria-expanded", "false");
+          [el.sBtn, el.qBtn, picker].forEach(function(b){ b.setAttribute("aria-expanded", "false"); });
+          menuButton = null;
           wakeChrome();
         }
         return true;
