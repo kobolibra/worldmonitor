@@ -1,10 +1,9 @@
 /* Bloomberg Live for macOS - controls shared by the native and WebKit decoders.
 
-   Owns the floating chrome described in mac.css: the control capsule, the
-   signal panel, the on-screen display, keyboard additions, and the two things
-   the shell needs to be told about the chrome - where the capsule is, so a
-   native glass can sit under it, and whether the chrome is showing, so the
-   window buttons can fade with it. */
+   Owns the chrome described in mac.css: the three lines of controls over the
+   bottom of the picture, the signal panel, the on-screen display, keyboard
+   additions, and the bridge to the shell - which draws the source and quality
+   menus natively when it can, and fades the window buttons with the chrome. */
 (function(){
   "use strict";
   if(window.__bbgShell !== "mac") return;
@@ -22,19 +21,18 @@
   var channel = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.bbgPlayer;
   function post(o){ try{ channel.postMessage(JSON.stringify(o)); }catch(e){} }
 
-  document.querySelector(".brand h1").textContent = "Bloomberg";
-
-  /* ---------- The HUD's two rows ----------
+  /* ---------- Three lines ----------
      The markup is shared with the browser and the television, whose rail is a
-     single row of text. On a Mac the same controls are regrouped here into
-     transport above and time below; see mac.css. */
+     single row of text. On a Mac the same controls are regrouped here: what is
+     on, where in the broadcast, and what can be done about it. */
   function div(cls){ var d = document.createElement("div"); d.className = cls; return d; }
-  var transport = div("mk-row mk-transport"), start = div("mk-side mk-start"),
-    middle = div("mk-side mk-middle"), end = div("mk-side mk-end"), scrub = div("mk-row mk-scrub");
-  start.append(el.macMute, el.macVolume);
-  middle.append(el.macPlay);
-  end.append(el.macSignal.closest(".qsel"), el.macPiP, el.fsBtn);
-  transport.append(start, middle, end);
+  var meta = div("mk-row mk-meta"), scrub = div("mk-row mk-scrub"),
+    transport = div("mk-row mk-transport"), start = div("mk-side mk-start"), end = div("mk-side mk-end");
+
+  var title = document.createElement("h2");
+  title.className = "mk-title";
+  title.textContent = "Bloomberg Television";
+  meta.append(title, el.sBtn.closest(".qsel"), el.qBtn.closest(".qsel"));
 
   var track = div("mk-track"), trackBar = div("mk-bar"), trackBuf = div("mk-buf"),
     trackFill = div("mk-fill"), trackKnob = div("mk-knob");
@@ -42,44 +40,112 @@
   track.append(trackBar, trackKnob);
   track.setAttribute("role", "button");
   track.setAttribute("aria-label", "直播进度");
-  scrub.append(el.sBtn.closest(".qsel"), el.qBtn.closest(".qsel"), track, el.liveBtn);
-  rail.append(transport, scrub);
+  scrub.append(track, el.liveBtn);
+
+  start.append(el.macPlay, el.macMute, el.macVolume);
+  end.append(el.macSignal.closest(".qsel"), el.macPiP, el.fsBtn);
+  transport.append(start, end);
+  rail.append(meta, scrub, transport);
 
   var behindBy = document.createElement("span");
   behindBy.className = "behind-by";
   el.liveBtn.appendChild(behindBy);
 
   /* Glyphs in the platform's own vocabulary: diagonal arrows for full screen
-     rather than four corners, a speaker whose waves follow the level, and the
-     up-and-down chevron of a pop-up button. */
-  el.fsBtn.querySelector("svg").innerHTML =
+     rather than four corners, a speaker whose waves follow the level, an
+     information mark for the signal panel, the up-and-down chevron of a
+     pop-up button, and the eight-spoke spinner. */
+  function svg(node, viewBox, html, stroke){
+    var g = node.querySelector("svg");
+    if(viewBox) g.setAttribute("viewBox", viewBox);
+    if(stroke) g.setAttribute("stroke-width", stroke);
+    g.innerHTML = html;
+  }
+  svg(el.fsBtn, null,
     '<g class="fs-enter"><path d="M13.5 4.5h6v6"/><path d="M19.5 4.5 13 11"/><path d="M10.5 19.5h-6v-6"/><path d="M4.5 19.5 11 13"/></g>' +
-    '<g class="fs-exit"><path d="M14 4.5V10h5.5"/><path d="M14 10l5.5-5.5"/><path d="M10 19.5V14H4.5"/><path d="M10 14l-5.5 5.5"/></g>';
-  el.fsBtn.querySelector("svg").setAttribute("stroke-width", "1.7");
-  el.macMute.querySelector("svg").innerHTML =
+    '<g class="fs-exit"><path d="M14 4.5V10h5.5"/><path d="M14 10l5.5-5.5"/><path d="M10 19.5V14H4.5"/><path d="M10 14l-5.5 5.5"/></g>', "1.7");
+  svg(el.macMute, null,
     '<path d="M3.5 9.6c0-.6.4-1 1-1h2.7l3.9-3.3c.6-.5 1.5-.1 1.5.7v12c0 .8-.9 1.2-1.5.7l-3.9-3.3H4.5c-.6 0-1-.4-1-1z" fill="currentColor" stroke="none"/>' +
     '<g class="icon-on"><path class="wave-1" d="M15.3 9.2a4 4 0 0 1 0 5.6"/><path class="wave-2" d="M17.9 6.6a7.6 7.6 0 0 1 0 10.8"/></g>' +
-    '<path class="icon-off" d="m15.5 10 4 4m0-4-4 4"/>';
+    '<path class="icon-off" d="m15.5 10 4 4m0-4-4 4"/>');
+  svg(el.macSignal, null,
+    '<circle cx="12" cy="12" r="8.75"/><path d="M12 11v5.2"/><circle cx="12" cy="7.9" r="1.05" fill="currentColor" stroke="none"/>', "1.6");
   [el.sBtn, el.qBtn].forEach(function(b){
     var chev = b.querySelector(".q-chev");
     chev.setAttribute("viewBox", "0 0 10 14");
     chev.setAttribute("stroke-width", "1.6");
     chev.innerHTML = '<path d="M2 5.2 5 2.2l3 3M2 8.8l3 3 3-3"/>';
   });
+  var spinner = document.querySelector(".state .spinner");
+  if(spinner){
+    var spokes = "";
+    for(var i = 0; i < 8; i++){
+      spokes += '<rect x="11" y="1.5" width="2" height="6" rx="1" transform="rotate(' + (i * 45) +
+        ' 12 12)" fill="#fff" opacity="' + (1 - i * .11).toFixed(2) + '"/>';
+    }
+    spinner.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' + spokes + '</svg>';
+  }
 
-  /* A menu opens over the button that opened it, kept inside the HUD. */
+  /* ---------- Menus ----------
+     A current shell draws the source and quality menus itself: real menus,
+     with the system's vibrancy, type, keyboard handling and checkmarks. This
+     page only describes them. An older shell gets the page's own menus,
+     placed over the button that opened them. */
+  function nativeMenus(){ return (window.__bbgShellVersion || 0) >= 2; }
   function placeMenu(pop, button){
     if(pop.hidden) return;
     var r = rail.getBoundingClientRect(), b = button.getBoundingClientRect();
-    var left = Math.max(6, Math.min(b.left - r.left - 4, r.width - pop.offsetWidth - 6));
-    pop.style.left = Math.round(left) + "px";
+    var left = button === el.macSignal
+      ? null : Math.max(6, Math.min(b.left - r.left - 6, r.width - pop.offsetWidth - 6));
+    if(left !== null) pop.style.left = Math.round(left) + "px";
+    pop.style.bottom = Math.round(r.bottom - b.top + 8) + "px";
   }
-  [["sMenu", el.sBtn], ["qMenu", el.qBtn]].forEach(function(pair){
+  [["sMenu", el.sBtn], ["qMenu", el.qBtn], ["macDetails", el.macSignal]].forEach(function(pair){
     var pop = document.getElementById(pair[0]);
     if(!pop) return;
     new MutationObserver(function(){ placeMenu(pop, pair[1]); })
       .observe(pop, {attributes:true, attributeFilter:["hidden"]});
   });
+  var menuHold = false;
+  function showNativeMenu(kind){
+    var button = kind === "source" ? el.sBtn : el.qBtn;
+    if(button.disabled) return;
+    var items = [].map.call(document.querySelectorAll(kind === "source" ? "#sList .q-item" : "#qList .q-item"),
+      function(item, i){
+        var name = item.querySelector(".q-lbl"), detail = item.querySelector(".q-rate");
+        return {
+          id: item.getAttribute(kind === "source" ? "data-src" : "data-level") || "",
+          title: name ? name.textContent : "",
+          detail: detail ? detail.textContent : "",
+          checked: item.getAttribute("aria-selected") === "true",
+          key: kind === "source" && i < 9 ? String(i + 1) : ""
+        };
+      });
+    if(!items.length) return;
+    var b = button.getBoundingClientRect();
+    menuHold = true;
+    button.setAttribute("aria-expanded", "true");
+    post({a:"menu", kind:kind, x:b.left, y:b.top, w:b.width, h:b.height, items:items});
+  }
+  document.addEventListener("click", function(e){
+    if(!nativeMenus()) return;
+    var button = e.target.closest && e.target.closest("#sBtn, #qBtn");
+    if(!button) return;
+    e.preventDefault();
+    e.stopPropagation();
+    showNativeMenu(button === el.sBtn ? "source" : "quality");
+  }, true);
+  function pick(arg){
+    var at = String(arg || "").indexOf(":");
+    if(at < 0) return;
+    var kind = arg.slice(0, at), id = arg.slice(at + 1);
+    var items = document.querySelectorAll(kind === "source" ? "#sList .q-item" : "#qList .q-item");
+    [].some.call(items, function(item){
+      if(item.getAttribute(kind === "source" ? "data-src" : "data-level") !== id) return false;
+      item.click();
+      return true;
+    });
+  }
 
   var state = {phase:"connecting", paused:false, muted:false, volume:1,
     behind:false, behindBy:NaN, native:false, pip:false, decoder:"—"};
@@ -130,6 +196,7 @@
     el.liveTxt.textContent = text;
     var showBehind = ready && state.behind && Number.isFinite(state.behindBy) && state.behindBy >= 1;
     behindBy.textContent = showBehind ? "−" + formatBehind(state.behindBy) : "";
+    track.setAttribute("aria-valuetext", showBehind ? "落后直播 " + Math.round(state.behindBy) + " 秒" : "直播");
     el.liveBtn.classList.toggle("pending", !ready);
     el.liveBtn.classList.toggle("paused", ready && state.paused && !state.behind);
     el.liveBtn.classList.toggle("behind", ready && state.behind);
@@ -144,9 +211,10 @@
     reportChrome();
   }
 
+  /* Minutes and seconds, as a clock reads: -0:34, -1:05. */
   function formatBehind(s){
     s = Math.round(s);
-    return s < 60 ? s + "s" : Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
+    return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
   }
 
   /* ---------- The live track ----------
@@ -299,13 +367,14 @@
     osd(v === 0 || state.muted ? "muted" : "sound", "音量 " + Math.round(v * 100) + "%", v);
   }
   var wheelCarry = 0;
-  el.macVolume.parentElement.addEventListener("wheel", function(e){
+  function onWheel(e){
     e.preventDefault();
     wheelCarry += (Math.abs(e.deltaY) > Math.abs(e.deltaX) ? -e.deltaY : e.deltaX);
     if(Math.abs(wheelCarry) < 24) return;
     nudgeVolume(wheelCarry > 0 ? .05 : -.05);
     wheelCarry = 0;
-  }, {passive:false});
+  }
+  [el.macMute, el.macVolume].forEach(function(n){ n.addEventListener("wheel", onWheel, {passive:false}); });
 
   /* ---------- Sources ---------- */
   var sources = [], currentSource = null;
@@ -346,6 +415,13 @@
       if(/^[1-9]$/.test(k) && !window.__bbgMenuSources){ e.preventDefault(); command("source", parseInt(k, 10) - 1); }
       return;
     }
+    if(k === "s" && nativeMenus()){
+      e.preventDefault();
+      e.stopPropagation();
+      wakeChrome();
+      showNativeMenu("source");
+      return;
+    }
     if(k === "arrowup" || k === "arrowdown"){
       e.preventDefault();
       nudgeVolume(k === "arrowup" ? .05 : -.05);
@@ -378,14 +454,22 @@
         if(s) actions.source(s.id);
         return true;
       case "pinned": osd("pin", arg ? "窗口保持在最前" : "窗口不再保持在最前"); return true;
+      case "pick": pick(arg); return true;
+      case "hold":
+        menuHold = !!arg;
+        if(!menuHold){
+          el.sBtn.setAttribute("aria-expanded", "false");
+          el.qBtn.setAttribute("aria-expanded", "false");
+          wakeChrome();
+        }
+        return true;
+      case "clocks": root.classList.toggle("mk-noclocks", !arg); return true;
     }
     return false;
   }
 
   /* ---------- Chrome visibility, reported to the shell ----------
-     The capsule's rectangle lets the shell put a real NSVisualEffectView under
-     it while AVPlayer draws the picture, and the visibility lets it fade the
-     window buttons together with the bars. Both are sent only on change. */
+     So the window buttons fade with the chrome. Sent only on change. */
   var hovering = false, lastChrome = "", chromeQueued = false;
   function chromeVisible(){ return !body.classList.contains("idle"); }
   function reportChrome(){
@@ -393,12 +477,7 @@
     chromeQueued = true;
     requestAnimationFrame(function(){
       chromeQueued = false;
-      var visible = chromeVisible(), msg = {a:"chrome", visible:visible};
-      if(root.classList.contains("native") && !state.pip){
-        var r = rail.getBoundingClientRect();
-        var radius = parseFloat(getComputedStyle(rail).borderTopLeftRadius) || 16;
-        if(r.width > 0 && r.height > 0) msg.hud = {x:r.left, y:r.top, w:r.width, h:r.height, r:radius};
-      }
+      var msg = {a:"chrome", visible:chromeVisible()};
       var key = JSON.stringify(msg);
       if(key === lastChrome) return;
       lastChrome = key;
@@ -451,7 +530,7 @@
     osd:osd,
     isMuted:function(){ return state.muted; },
     canHideControls:function(){
-      return !hovering && el.macDetails.hidden && state.phase === "playing" && !state.paused && !state.pip;
+      return !hovering && !menuHold && el.macDetails.hidden && state.phase === "playing" && !state.paused && !state.pip;
     }
   };
   updatePlayback({});
