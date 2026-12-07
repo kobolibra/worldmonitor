@@ -17,8 +17,9 @@ let engineDefaultsKey = "BBGUseWebDecoder"
 let floatDefaultsKey = "BBGFloatOnTop"
 /// Remembered across launches: whether the market clocks are shown.
 let clocksDefaultsKey = "BBGHideClocks"
-/// What the page is told this shell can do. 2: native source and quality menus.
-let shellVersion = 2
+/// What the page is told this shell can do. 2: native source and quality
+/// menus. 3: both in one menu, in sections, aligned to either end.
+let shellVersion = 3
 
 /// A menu key equivalent for one of the arrow keys.
 private func arrowKey(_ code: Int) -> String {
@@ -345,46 +346,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
 	// MARK: - Menus the page asks for
 
-	/// The source or quality menu, as a real menu.
+	/// The source and quality menu, as a real menu.
 	///
-	/// The page describes the entries and where its button is; the menu opens
-	/// upwards from the top of the button, because the button sits at the
-	/// bottom of the window and a menu that opened downwards would run off it.
+	/// The page describes the entries - as one list, or as sections each with
+	/// a title - and where its button is. The menu opens upwards from the top
+	/// of the button, because the button sits at the bottom of the window and
+	/// a menu that opened downwards would run off it, and it lines up with
+	/// whichever end of the button is nearer the window's edge.
 	private func popUpPageMenu(_ o: [String: Any]) {
-		guard let kind = o["kind"] as? String, let list = o["items"] as? [[String: Any]],
-			let x = o["x"] as? Double, let y = o["y"] as? Double,
-			let host = window.contentView, !list.isEmpty
+		var sections: [(title: String?, kind: String, items: [[String: Any]])] = []
+		if let list = o["sections"] as? [[String: Any]] {
+			for section in list {
+				guard let kind = section["kind"] as? String,
+					let items = section["items"] as? [[String: Any]], !items.isEmpty else { continue }
+				sections.append((title: section["title"] as? String, kind: kind, items: items))
+			}
+		} else if let kind = o["kind"] as? String, let items = o["items"] as? [[String: Any]], !items.isEmpty {
+			sections.append((title: nil, kind: kind, items: items))
+		}
+		guard !sections.isEmpty, let x = o["x"] as? Double, let y = o["y"] as? Double,
+			let host = window.contentView
 		else {
 			pageCommand("hold", false)
 			return
 		}
+		let width = (o["w"] as? Double) ?? 0
 		let menu = NSMenu(title: "")
 		menu.autoenablesItems = false
 		menu.delegate = self
-		let detailColumn = AppDelegate.detailColumn(for: list)
-		for entry in list {
-			guard let id = entry["id"] as? String, let title = entry["title"] as? String else { continue }
-			let item = NSMenuItem(title: title, action: #selector(pageMenuChose(_:)), keyEquivalent: "")
-			item.target = self
-			item.representedObject = "\(kind):\(id)"
-			item.state = (entry["checked"] as? Bool) == true ? .on : .off
-			if let detail = entry["detail"] as? String, !detail.isEmpty {
-				item.attributedTitle = AppDelegate.menuTitle(title, detail: detail, column: detailColumn)
+		let detailColumn = AppDelegate.detailColumn(for: sections.flatMap { $0.items })
+		for (index, section) in sections.enumerated() {
+			if index > 0 { menu.addItem(.separator()) }
+			if let title = section.title, !title.isEmpty, sections.count > 1 {
+				menu.addItem(AppDelegate.sectionHeader(title))
 			}
-			if let key = entry["key"] as? String, !key.isEmpty {
-				item.keyEquivalent = key
-				item.keyEquivalentModifierMask = [.command]
+			for entry in section.items {
+				guard let id = entry["id"] as? String, let title = entry["title"] as? String else { continue }
+				let item = NSMenuItem(title: title, action: #selector(pageMenuChose(_:)), keyEquivalent: "")
+				item.target = self
+				item.representedObject = "\(section.kind):\(id)"
+				item.state = (entry["checked"] as? Bool) == true ? .on : .off
+				if let detail = entry["detail"] as? String, !detail.isEmpty {
+					item.attributedTitle = AppDelegate.menuTitle(title, detail: detail, column: detailColumn)
+				}
+				if let key = entry["key"] as? String, !key.isEmpty {
+					item.keyEquivalent = key
+					item.keyEquivalentModifierMask = [.command]
+				}
+				menu.addItem(item)
 			}
-			menu.addItem(item)
 		}
 		// The page measures from the top left, AppKit from the bottom left. A
 		// nil positioning item puts the menu's top left corner at the point, so
-		// adding the menu's own height lifts it clear of the button. The small
-		// left shift lines the item text up with the button text, past the
-		// column the checkmarks use.
-		let buttonTop = host.bounds.height - y
-		let point = NSPoint(x: x - 10, y: buttonTop + 6 + menu.size.height)
+		// adding the menu's own height lifts it clear of the button.
+		let buttonLeft = CGFloat(x), buttonWidth = CGFloat(width)
+		let buttonTop: CGFloat = host.bounds.height - CGFloat(y)
+		let size = menu.size
+		let left: CGFloat = (o["align"] as? String) == "right"
+			? buttonLeft + buttonWidth - size.width + 6
+			: buttonLeft - 10
+		let point = NSPoint(x: max(4, min(left, host.bounds.width - size.width - 4)),
+							y: buttonTop + 6 + size.height)
 		menu.popUp(positioning: nil, at: point, in: host)
+	}
+
+	/// A section title in a menu, in the system's own style where it has one.
+	private static func sectionHeader(_ title: String) -> NSMenuItem {
+		if #available(macOS 14.0, *) {
+			return NSMenuItem.sectionHeader(title: title)
+		}
+		let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+		item.isEnabled = false
+		item.attributedTitle = NSAttributedString(string: title, attributes: [
+			.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold),
+			.foregroundColor: NSColor.secondaryLabelColor,
+		])
+		return item
 	}
 
 	@objc private func pageMenuChose(_ sender: NSMenuItem) {
