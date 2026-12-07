@@ -19,6 +19,27 @@ final class ShellWebView: WKWebView {
 	/// Matches the height of the page's top scrim.
 	var dragBand: CGFloat = 52
 
+	/// The menu to show for a right click instead of WebKit's own.
+	var contextMenuProvider: (() -> NSMenu?)?
+	var onContextMenuClosed: (() -> Void)?
+
+	override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+		if let custom = contextMenuProvider?() {
+			// WebKit built this menu and will show it; only its contents change.
+			menu.removeAllItems()
+			for item in custom.items {
+				custom.removeItem(item)
+				menu.addItem(item)
+			}
+		}
+		super.willOpenMenu(menu, with: event)
+	}
+
+	override func didCloseMenu(_ menu: NSMenu, with event: NSEvent?) {
+		super.didCloseMenu(menu, with: event)
+		onContextMenuClosed?()
+	}
+
 	private func inDragBand(_ event: NSEvent) -> Bool {
 		guard let window = window, !window.styleMask.contains(.fullScreen),
 			let content = window.contentView else { return false }
@@ -45,78 +66,6 @@ final class ShellWebView: WKWebView {
 		case "None": break
 		default: window.zoom(nil)
 		}
-	}
-}
-
-/// A real blur under the page's control capsule.
-///
-/// The page cannot blur the picture itself: the video is a native layer
-/// beneath a transparent web view, and a CSS backdrop filter only samples what
-/// the page painted. So the page reports the capsule's rectangle and this view
-/// is placed exactly there, between the picture and the web view. Blending
-/// within the window is what lets it sample the AVPlayerLayer underneath.
-final class HUDGlass: NSVisualEffectView {
-	private var radius: CGFloat = -1
-
-	override init(frame: NSRect) {
-		super.init(frame: frame)
-		material = .hudWindow
-		blendingMode = .withinWindow
-		// Inactive windows normally flatten their materials. A television that
-		// greys its controls whenever another window has focus looks broken.
-		state = .active
-		appearance = NSAppearance(named: .darkAqua)
-		alphaValue = 0
-		isHidden = true
-	}
-
-	required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-	// The web view above owns every event; this view only paints.
-	override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-	func place(_ rect: CGRect, cornerRadius: CGFloat) {
-		CATransaction.begin()
-		CATransaction.setDisableActions(true)
-		frame = rect
-		CATransaction.commit()
-		if cornerRadius != radius {
-			radius = cornerRadius
-			maskImage = HUDGlass.roundedMask(radius: cornerRadius)
-		}
-	}
-
-	/// A stretchable mask is how a visual effect view is given round corners;
-	/// a corner radius on its layer is not reliably honoured by the material.
-	private static func roundedMask(radius: CGFloat) -> NSImage {
-		let r = max(0, radius)
-		let edge = r * 2 + 1
-		let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
-			NSColor.black.setFill()
-			NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
-			return true
-		}
-		image.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
-		image.resizingMode = .stretch
-		return image
-	}
-
-	func show(_ on: Bool, animated: Bool = true) {
-		if on { isHidden = false }
-		let target: CGFloat = on ? 1 : 0
-		guard animated else {
-			alphaValue = target
-			isHidden = !on
-			return
-		}
-		NSAnimationContext.runAnimationGroup({ ctx in
-			ctx.duration = 0.32
-			ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.8, 0.25, 1)
-			self.animator().alphaValue = target
-		}, completionHandler: { [weak self] in
-			guard let self = self, !on, self.alphaValue == 0 else { return }
-			self.isHidden = true
-		})
 	}
 }
 
