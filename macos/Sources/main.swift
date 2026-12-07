@@ -15,6 +15,10 @@ let homeHost = "kobolibra.github.io"
 let engineDefaultsKey = "BBGUseWebDecoder"
 /// Remembered across launches: whether the main window floats over others.
 let floatDefaultsKey = "BBGFloatOnTop"
+/// Remembered across launches: whether the market clocks are shown.
+let clocksDefaultsKey = "BBGHideClocks"
+/// What the page is told this shell can do. 2: native source and quality menus.
+let shellVersion = 2
 
 /// A menu key equivalent for one of the arrow keys.
 private func arrowKey(_ code: Int) -> String {
@@ -43,7 +47,7 @@ private func jsQuote(_ s: String) -> String {
 	return "\"" + out + "\""
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate,
 	NSMenuItemValidation, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler
 {
 
@@ -53,13 +57,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 	// MARK: Window chrome
 	//
 	// The picture is the window: the frame is held to the feed's aspect ratio
-	// and the page's chrome floats over it. These are the native halves of
-	// that - a blur under the control capsule, the window buttons that fade
-	// with the page's bars, and the overlay for a page that could not load.
-	private var hudGlass: HUDGlass!
+	// and the page's chrome stands on it. These are the native halves of that -
+	// the window buttons that fade with the page's chrome, the menus the page
+	// asks for, and the overlay for a page that could not load.
 	private var overlay: ConnectionOverlay!
 	private var chromeVisible = true
-	private var glassWanted = false
+	private var hideClocks = UserDefaults.standard.bool(forKey: clocksDefaultsKey)
 	private var aspect = NSSize(width: 16, height: 9)
 	private var titleObserver: NSKeyValueObservation?
 	private var pathMonitor: NWPathMonitor?
@@ -225,6 +228,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 		cfg.userContentController.add(self, name: "bbgFullscreen")
 		// The second channel: everything to do with playback.
 		cfg.userContentController.add(self, name: "bbgPlayer")
+		// Before the page's own scripts run, so its first layout already knows
+		// which menus this shell will draw for it.
+		cfg.userContentController.addUserScript(WKUserScript(
+			source: "window.__bbgShellVersion=\(shellVersion);",
+			injectionTime: .atDocumentStart, forMainFrameOnly: true))
 
 		// WebKit blocks the navigation on a Safe Browsing lookup before it will
 		// paint. The destination here is a static file in our own repository,
@@ -243,6 +251,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 		web.uiDelegate = self
 		web.allowsBackForwardNavigationGestures = false
 		web.allowsMagnification = false
+		web.contextMenuProvider = { [weak self] in self?.pictureMenu() }
+		web.onContextMenuClosed = { [weak self] in self?.pageCommand("hold", false) }
 
 		// The web view has to be see-through, or it would paint over the picture
 		// underneath it. The backdrop moves to the container view instead.
@@ -314,6 +324,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 			togglePiP()
 		case "chrome":
 			applyChrome(o)
+		case "menu":
+			popUpPageMenu(o)
 		case "sources":
 			applySources(o)
 		default:
@@ -323,26 +335,149 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
 	// MARK: - Chrome reported by the page
 
-	/// The page's bars are showing or hidden, and its capsule is here.
+	/// The page's chrome is showing or hidden.
 	private func applyChrome(_ o: [String: Any]) {
-		if let hud = o["hud"] as? [String: Any],
-			let x = hud["x"] as? Double, let y = hud["y"] as? Double,
-			let w = hud["w"] as? Double, let h = hud["h"] as? Double,
-			w > 1, h > 1
-		{
-			// Top-left to bottom-left, exactly as for the stage rectangle.
-			let hostHeight = window?.contentView?.bounds.height ?? 0
-			let rect = CGRect(x: x, y: hostHeight - (y + h), width: w, height: h)
-			hudGlass.place(rect, cornerRadius: CGFloat((hud["r"] as? Double) ?? 16))
-			glassWanted = true
-		} else {
-			glassWanted = false
-		}
 		let visible = (o["visible"] as? Bool) ?? true
 		let changed = visible != chromeVisible
 		chromeVisible = visible
-		hudGlass.show(glassWanted && visible && player != nil && pipWindow == nil)
 		if changed { fadeWindowButtons(visible) }
+	}
+
+	// MARK: - Menus the page asks for
+
+	/// The source or quality menu, as a real menu.
+	///
+	/// The page describes the entries and where its button is; the menu opens
+	/// upwards from the top of the button, because the button sits at the
+	/// bottom of the window and a menu that opened downwards would run off it.
+	private func popUpPageMenu(_ o: [String: Any]) {
+		guard let kind = o["kind"] as? String, let list = o["items"] as? [[String: Any]],
+			let x = o["x"] as? Double, let y = o["y"] as? Double,
+			let host = window.contentView, !list.isEmpty
+		else {
+			pageCommand("hold", false)
+			return
+		}
+		let menu = NSMenu(title: "")
+		menu.autoenablesItems = false
+		menu.delegate = self
+		let detailColumn = AppDelegate.detailColumn(for: list)
+		for entry in list {
+			guard let id = entry["id"] as? String, let title = entry["title"] as? String else { continue }
+			let item = NSMenuItem(title: title, action: #selector(pageMenuChose(_:)), keyEquivalent: "")
+			item.target = self
+			item.representedObject = "\(kind):\(id)"
+			item.state = (entry["checked"] as? Bool) == true ? .on : .off
+			if let detail = entry["detail"] as? String, !detail.isEmpty {
+				item.attributedTitle = AppDelegate.menuTitle(title, detail: detail, column: detailColumn)
+			}
+			if let key = entry["key"] as? String, !key.isEmpty {
+				item.keyEquivalent = key
+				item.keyEquivalentModifierMask = [.command]
+			}
+			menu.addItem(item)
+		}
+		// The page measures from the top left, AppKit from the bottom left. A
+		// nil positioning item puts the menu's top left corner at the point, so
+		// adding the menu's own height lifts it clear of the button. The small
+		// left shift lines the item text up with the button text, past the
+		// column the checkmarks use.
+		let buttonTop = host.bounds.height - y
+		let point = NSPoint(x: x - 10, y: buttonTop + 6 + menu.size.height)
+		menu.popUp(positioning: nil, at: point, in: host)
+	}
+
+	@objc private func pageMenuChose(_ sender: NSMenuItem) {
+		guard let pick = sender.representedObject as? String else { return }
+		pageCommand("pick", pick)
+	}
+
+	/// Where the right-aligned detail column starts: far enough right for the
+	/// longest title, so details line up like the shortcuts in a menu do.
+	private static func detailColumn(for list: [[String: Any]]) -> CGFloat {
+		let font = NSFont.menuFont(ofSize: 0)
+		var widest: CGFloat = 0
+		for entry in list {
+			let title = (entry["title"] as? String) ?? ""
+			let detail = (entry["detail"] as? String) ?? ""
+			let w = (title as NSString).size(withAttributes: [.font: font]).width +
+				(detail as NSString).size(withAttributes: [.font: font]).width
+			widest = max(widest, w)
+		}
+		return max(180, widest + 40)
+	}
+
+	private static func menuTitle(_ title: String, detail: String, column: CGFloat) -> NSAttributedString {
+		let font = NSFont.menuFont(ofSize: 0)
+		let style = NSMutableParagraphStyle()
+		style.tabStops = [NSTextTab(textAlignment: .right, location: column)]
+		let text = NSMutableAttributedString(string: title, attributes: [.font: font, .paragraphStyle: style])
+		text.append(NSAttributedString(string: "\t" + detail, attributes: [
+			.font: font, .paragraphStyle: style, .foregroundColor: NSColor.secondaryLabelColor,
+		]))
+		return text
+	}
+
+	// While a menu is up the page must not fade its chrome out from under it.
+	func menuWillOpen(_ menu: NSMenu) { pageCommand("hold", true) }
+	func menuDidClose(_ menu: NSMenu) { pageCommand("hold", false) }
+
+	/// The right-click menu on the picture: what the window can do, rather than
+	/// WebKit's Reload and Inspect Element.
+	private func pictureMenu() -> NSMenu {
+		pageCommand("hold", true)
+		let menu = NSMenu(title: "")
+		func add(_ title: String, _ action: Selector, on: Bool = false, enabled: Bool = true) {
+			let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+			item.target = self
+			item.state = on ? .on : .off
+			item.isEnabled = enabled
+			menu.addItem(item)
+		}
+		let paused = player != nil && userPaused
+		add(player == nil ? "\u{64ad}\u{653e}/\u{6682}\u{505c}" : paused ? "\u{64ad}\u{653e}" : "\u{6682}\u{505c}", #selector(menuPlayPause))
+		add(player != nil && muted ? "\u{53d6}\u{6d88}\u{9759}\u{97f3}" : "\u{9759}\u{97f3}", #selector(menuMute))
+		add("\u{56de}\u{5230}\u{76f4}\u{64ad}", #selector(menuLive))
+		menu.addItem(.separator())
+		if !sources.isEmpty {
+			let holder = NSMenuItem(title: "\u{4fe1}\u{53f7}\u{6e90}", action: nil, keyEquivalent: "")
+			let sub = NSMenu(title: "\u{4fe1}\u{53f7}\u{6e90}")
+			for source in sources {
+				let entry = NSMenuItem(title: source.name, action: #selector(menuSelectSource(_:)), keyEquivalent: "")
+				entry.target = self
+				entry.representedObject = source.id
+				entry.state = source.id == currentSource ? .on : .off
+				sub.addItem(entry)
+			}
+			holder.submenu = sub
+			menu.addItem(holder)
+			menu.addItem(.separator())
+		}
+		add("\u{753b}\u{4e2d}\u{753b}", #selector(togglePiP), on: pipWindow != nil, enabled: player != nil)
+		add("\u{4fdd}\u{6301}\u{5728}\u{6700}\u{524d}\u{9762}", #selector(toggleFloat), on: floatOnTop)
+		add(window.styleMask.contains(.fullScreen) ? "\u{9000}\u{51fa}\u{5168}\u{5c4f}\u{5e55}" : "\u{8fdb}\u{5165}\u{5168}\u{5c4f}\u{5e55}", #selector(menuFullScreen))
+		menu.addItem(.separator())
+		add("\u{4fe1}\u{53f7}\u{8be6}\u{60c5}", #selector(menuDetails))
+		return menu
+	}
+
+	/// The Dock icon's menu: the two things worth doing without the window.
+	func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+		let menu = NSMenu(title: "")
+		let play = NSMenuItem(title: "\u{64ad}\u{653e}/\u{6682}\u{505c}", action: #selector(menuPlayPause), keyEquivalent: "")
+		play.target = self
+		menu.addItem(play)
+		if !sources.isEmpty {
+			menu.addItem(.separator())
+			for source in sources {
+				let entry = NSMenuItem(title: source.name, action: #selector(menuSelectSource(_:)), keyEquivalent: "")
+				entry.target = self
+				entry.representedObject = source.id
+				entry.state = source.id == currentSource ? .on : .off
+				menu.addItem(entry)
+			}
+		}
+		return menu
 	}
 
 	/// The traffic lights go with the bars, so a picture left alone is only a
@@ -508,7 +643,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 		player = nil
 		item = nil
 		videoView?.isHidden = true
-		hudGlass?.show(false, animated: false)
 		userPaused = false
 		governor.reset()
 		// With no native player the page's own decoder may be playing, and
@@ -1241,14 +1375,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 		videoView.isHidden = true
 		host.addSubview(videoView)
 
-		// Between the picture and the page: the blur under the control capsule.
-		// It tracks the capsule, which is centred and pinned to the bottom, so
-		// these margins keep it there through a live resize until the page's
-		// next report lands.
-		hudGlass = HUDGlass(frame: .zero)
-		hudGlass.autoresizingMask = [.minXMargin, .maxXMargin, .maxYMargin]
-		host.addSubview(hudGlass)
-
 		web.translatesAutoresizingMaskIntoConstraints = false
 		host.addSubview(web)
 		NSLayoutConstraint.activate([
@@ -1412,6 +1538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 		view.addItem(item("\u{8fdb}\u{5165}\u{5168}\u{5c4f}\u{5e55}", #selector(menuFullScreen), "f", [.command, .control], target: self))
 		view.addItem(item("\u{753b}\u{4e2d}\u{753b}", #selector(togglePiP), "p", [.command, .option], target: self))
 		view.addItem(item("\u{4fdd}\u{6301}\u{5728}\u{6700}\u{524d}\u{9762}", #selector(toggleFloat), "t", [.command, .option], target: self))
+		view.addItem(item("\u{663e}\u{793a}\u{5e02}\u{573a}\u{65f6}\u{949f}", #selector(toggleClocks), target: self))
 		view.addItem(.separator())
 		let engine = item("\u{4f7f}\u{7528}\u{7f51}\u{9875}\u{89e3}\u{7801}\u{5668} (hls.js)", #selector(toggleEngine), "e", target: self)
 		view.addItem(engine)
@@ -1465,6 +1592,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 		pageCommand("source", id)
 	}
 
+	@objc private func toggleClocks() {
+		hideClocks.toggle()
+		UserDefaults.standard.set(hideClocks, forKey: clocksDefaultsKey)
+		pageCommand("clocks", !hideClocks)
+	}
+
 	@objc private func toggleFloat() {
 		floatOnTop.toggle()
 		UserDefaults.standard.set(floatOnTop, forKey: floatDefaultsKey)
@@ -1476,6 +1609,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 		switch menuItem.action {
 		case #selector(toggleFloat):
 			menuItem.state = floatOnTop ? .on : .off
+		case #selector(toggleClocks):
+			menuItem.state = hideClocks ? .off : .on
 		case #selector(menuFullScreen):
 			menuItem.title = window.styleMask.contains(.fullScreen)
 				? "\u{9000}\u{51fa}\u{5168}\u{5c4f}\u{5e55}" : "\u{8fdb}\u{5165}\u{5168}\u{5c4f}\u{5e55}"
@@ -1550,6 +1685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 		retryTimer = nil
 		overlay.hide()
 		if window.styleMask.contains(.fullScreen) { tellPage(cinema: true) }
+		if hideClocks { pageCommand("clocks", false) }
 	}
 
 	// MARK: - A page that did not arrive
@@ -1574,7 +1710,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 		pageLoaded = false
 		releasePlayer()
 		overlay.showFailure(error)
-		hudGlass.show(false, animated: false)
 		fadeWindowButtons(true, animated: false)
 		chromeVisible = true
 		// Keep trying on a slow clock as well, for networks that come back
@@ -1711,7 +1846,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 		pipWindow = w
 		pipView = pv
 		videoView.isHidden = true
-		hudGlass.show(false, animated: false)
 		w.orderFrontRegardless()
 		send(["t": "pip", "on": true])
 	}
